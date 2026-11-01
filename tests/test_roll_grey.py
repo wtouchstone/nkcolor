@@ -1,0 +1,127 @@
+"""Roll grey-scale analysis (user request, 2026-10-29)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from nkcolor.roll_grey import GreyScale, grey_scale, neutral_weights
+
+
+def _red_axis(green):
+    # A cross-processed red layer: shallow, and bending.
+    return 0.7 * green + 0.08 * np.sin(3.0 * green)
+
+
+def _blue_axis(green):
+    return 1.2 * green - 0.1 * green ** 2
+
+
+def _frame(rng, count=40000, foliage=0.45):
+    green = rng.uniform(0.0, 1.2, count)
+    red = _red_axis(green) + rng.normal(0, 0.03, count)
+    blue = _blue_axis(green) + rng.normal(0, 0.03, count)
+    # A large colored population that is not grey: it runs only in a
+    # narrow band of densities, offset in red and blue.
+    n = int(count * foliage)
+    g2 = rng.uniform(0.3, 0.5, n)
+    red2 = g2 + 0.25 + rng.normal(0, 0.02, n)
+    blue2 = g2 - 0.2 + rng.normal(0, 0.02, n)
+    rows = np.column_stack((np.r_[red, red2], np.r_[green, g2], np.r_[blue, blue2]))
+    return rows
+
+
+def test_the_grey_scale_follows_the_bending_grey_and_ignores_a_colored_band():
+    rng = np.random.default_rng(7)
+    result = grey_scale([_frame(rng) for _ in range(5)])
+    green = np.asarray(result.green)
+    inner = (green > 0.08) & (green < 1.1)
+
+    assert np.max(np.abs(np.asarray(result.red)[inner] - _red_axis(green[inner]))) < 0.03
+    assert np.max(np.abs(np.asarray(result.blue)[inner] - _blue_axis(green[inner]))) < 0.03
+
+
+def test_adjustments_and_straight_lines_report_what_each_channel_needs():
+    scale = GreyScale(
+        green=(0.0, 0.5, 1.0), red=(0.0, 0.4, 0.8), blue=(0.0, 0.6, 1.1),
+        share=(1.0, 1.0, 1.0), frame_count=1, base=(0, 0, 0), base_frames=(1, 1, 1),
+    )
+    assert scale.adjustments()["red"] == pytest.approx((0.0, 0.1, 0.2))
+    assert scale.adjustments()["green"] == (0.0, 0.0, 0.0)
+    assert scale.adjustments()["blue"] == pytest.approx((0.0, -0.1, -0.1))
+    slope, offset, bend = scale.straight_lines()["red"]
+    assert (slope, offset, bend) == pytest.approx((0.8, 0.0, 0.0), abs=1e-9)
+    assert scale.to_mapping()["lines"]["blue"][2] > 0.01
+
+
+def test_a_roll_without_pixels_is_refused():
+    with pytest.raises(ValueError):
+        grey_scale([np.zeros((0, 3))])
+
+
+def test_the_curves_move_a_grey_onto_green_in_the_shared_density_domain():
+    """2026-10-29: the points go into the pre-calibration curves, in their
+    density domain between the global dmin and dmax."""
+    from nkcolor.roll_grey import neutralizing_curves
+
+    green = np.linspace(0.05, 1.2, 24)
+    scale = GreyScale(
+        green=tuple(green), red=tuple(_red_axis(green)), blue=tuple(_blue_axis(green)),
+        share=tuple(np.ones(24) / 24), frame_count=1, base=(0, 0, 0), base_frames=(0, 0, 0),
+    )
+    low, high = np.full(3, -0.2), np.full(3, 3.0)
+    curves = neutralizing_curves(scale, low, high)
+    norm = lambda d: (d - low[0]) / (high[0] - low[0])
+
+    assert curves["green"] == [[0.0, 0.0], [1.0, 1.0]]
+    for name, axis in (("red", _red_axis), ("blue", _blue_axis)):
+        points = np.asarray(curves[name])
+        assert points[0, 0] == 0.0 and points[-1, 0] == 1.0
+        assert np.all(np.diff(points[:, 0]) > 0) and np.all(np.diff(points[:, 1]) >= 0)
+        assert np.all((points >= 0) & (points <= 1))
+        g = np.linspace(0.2, 1.1, 10)
+        moved = np.interp(norm(axis(g)), points[:, 0], points[:, 1])
+        assert np.max(np.abs(moved - norm(g))) < 0.01
+
+
+def test_weights_follow_the_grey_when_a_warm_population_runs_through_every_density():
+    """2026-10-29, Amsterdam roll: warm interiors outnumber the greys at every
+    density, so the unweighted path followed them. Weights from the render
+    keep the path on the greys."""
+    rng = np.random.default_rng(3)
+    frames, weights = [], []
+    for _ in range(4):
+        green = rng.uniform(0.0, 1.2, 20000)
+        grey = np.column_stack((_red_axis(green), green, _blue_axis(green)))
+        warm_green = rng.uniform(0.0, 1.2, 60000)
+        warm = np.column_stack((_red_axis(warm_green) - 0.2, warm_green, _blue_axis(warm_green) + 0.15))
+        rows = np.vstack((grey, warm)) + rng.normal(0, 0.02, (80000, 3))
+        frames.append(rows)
+        # The render calls the greys neutral and the warm pixels orange
+        weights.append(np.r_[np.full(20000, 0.9), np.full(60000, 0.05)])
+
+    unweighted = grey_scale(frames)
+    weighted = grey_scale(frames, weights=weights)
+    green = np.asarray(weighted.green)
+    inner = (green > 0.08) & (green < 1.1)
+
+    assert np.median(np.asarray(unweighted.red)[inner] - _red_axis(green[inner])) < -0.15
+    assert np.max(np.abs(np.asarray(weighted.red)[inner] - _red_axis(green[inner]))) < 0.03
+    assert np.max(np.abs(np.asarray(weighted.blue)[inner] - _blue_axis(green[inner]))) < 0.03
+    with pytest.raises(ValueError):
+        grey_scale(frames, weights=[w[:-1] for w in weights])
+
+
+def test_neutral_weights_favour_grey_and_skip_clipped_or_dark_pixels():
+    rows = np.array([
+        [0.5, 0.5, 0.5],      # grey
+        [0.55, 0.5, 0.46],    # warm
+        [0.9, 0.5, 0.2],      # orange
+        [0.99, 0.99, 0.99],   # clipped
+        [0.01, 0.01, 0.01],   # too dark
+    ])
+    w = neutral_weights(rows)
+    assert w[0] == pytest.approx(1.0)
+    assert 0.2 < w[1] < 0.8
+    assert w[2] < 0.01
+    assert w[3] == 0.0 and w[4] == 0.0

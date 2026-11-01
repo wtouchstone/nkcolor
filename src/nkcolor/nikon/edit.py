@@ -1,0 +1,1247 @@
+"""Interactive edits around the exact Nikon negative reconstruction.
+
+The edit runs before Nikon's meter analysis and inversion table builder.  A
+small preview is used while a control moves.  A larger preview replaces it
+when the control stops.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+from time import perf_counter
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import tifffile
+
+from nkcolor.density_bounds import crop_normalized, shared_relative_density_bounds
+from nkcolor.image import (
+    Curve,
+    build_pyramid,
+    identity_curve,
+    normalize_curve,
+    rgb16_to_rgb8,
+)
+from nkcolor.native_core import get_native_core
+
+from nkcolor.capture import CaptureBundle, to_nikon_exposures
+from . import builder
+from .build_cache import NikonBuildCache, precalibration_key
+from .custom_recovery import (
+    HIGHLIGHT_BLOCK_SIZE,
+    HIGHLIGHT_WHITE_PERCENTILE,
+    MAX_HIGHLIGHT_HEADROOM,
+    robust_highlight_headroom,
+    stable_highlight_samples,
+)
+from .enhancement import (
+    EnhancementSettings,
+    analyze_dee,
+    analyze_drag,
+    apply_dee,
+    apply_drag,
+)
+from .frame_context import NikonFrameContext, density_reference, density_span
+from .inversion import NikonRenderer
+from .lookup import apply_rgb_tables_python
+from . import grey_line as grey_line_module
+from . import light_conversion
+from . import roll_negative
+
+# Aliases for callers that used the previous private location. The
+# implementation lives in `custom_recovery.py` now.
+_stable_highlight_samples = stable_highlight_samples
+_robust_highlight_headroom = robust_highlight_headroom
+from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, correct_linear
+from .profiles import CHANNELS, FS16
+
+
+def _infrared_pyramid(
+    image: np.ndarray, targets: Mapping[str, int]
+) -> Dict[str, np.ndarray]:
+    """Build reduced infrared planes without a three-channel temporary."""
+    plane = np.asarray(image)
+    if plane.dtype != np.uint16 or plane.ndim != 2:
+        raise TypeError("the infrared source must be an H by W uint16 image")
+    height, width = plane.shape
+    result = {}
+    for name, target in targets.items():
+        step = max(1, int(round(max(height, width) / float(target))))
+        if step == 1:
+            result[name] = plane
+            continue
+        reduced_height = height // step * step
+        reduced_width = width // step * step
+        averaged = plane[:reduced_height, :reduced_width].reshape(
+            reduced_height // step,
+            step,
+            reduced_width // step,
+            step,
+        ).mean((1, 3))
+        result[name] = np.rint(averaged).astype(np.uint16)
+    return result
+
+
+def _clean_rgb_ir(
+    rgb: np.ndarray,
+    infrared: np.ndarray,
+    model: str,
+    dpi: int,
+    quality: str,
+) -> Tuple[np.ndarray, int]:
+    """Call nkscan's saved-scan cleaner without a scanner connection."""
+    try:
+        import nkscan
+    except ImportError as error:
+        raise RuntimeError("nkscan is required for infrared dust removal") from error
+    cleaner = getattr(nkscan, "clean_rgb_ir", None)
+    if cleaner is None:
+        raise RuntimeError("this nkscan build does not include saved-scan dust removal")
+    cleaned, rebuilt = cleaner(rgb, infrared, model, int(dpi), quality)
+    return np.asarray(cleaned, dtype=np.uint16), int(rebuilt)
+
+
+def _mix_density_channels(relative: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """Apply the three-channel matrix without the unsafe Windows matrix backend."""
+    mixed = np.empty_like(relative)
+    for output in range(3):
+        mixed[..., output] = (
+            matrix[output, 0] * relative[..., 0]
+            + matrix[output, 1] * relative[..., 1]
+            + matrix[output, 2] * relative[..., 2]
+        )
+    return mixed
+
+
+def _converted_density(base: np.ndarray, tables: Optional[np.ndarray]) -> np.ndarray:
+    """Where film base density lands after per-channel 16-bit code tables."""
+    codes = np.clip(np.rint(FS16 * 10.0 ** -np.asarray(base, dtype=np.float64)), 1, FS16).astype(np.int64)
+    if tables is not None:
+        codes = np.array([tables[channel][codes[channel]] for channel in range(3)], dtype=np.int64)
+    return (-np.log10(np.maximum(codes, 1) / FS16)).astype(np.float32)
+
+
+def _density_reference(linear: np.ndarray, rect: Sequence[int]) -> np.ndarray:
+    return density_reference(linear, rect)
+
+
+def _density_span(linear: np.ndarray, rect: Sequence[int], reference: np.ndarray) -> np.ndarray:
+    return density_span(linear, rect, reference)
+
+
+@dataclass(frozen=True)
+class EditSettings:
+    curves: Tuple[Curve, Curve, Curve]
+    matrix: np.ndarray
+    density_bounds: Optional[np.ndarray] = None
+    analysis_rect: Optional[Tuple[float, float, float, float]] = None
+    cms: bool = True
+    highlight_recovery: bool = False
+    enhancement: EnhancementSettings = EnhancementSettings()
+    infrared_dust: str = "off"
+    light: str = "tungsten"
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
+        raw_curves = data.get("curves", {})
+        if not isinstance(raw_curves, Mapping):
+            raise ValueError("curves must be an object")
+        curves = tuple(
+            normalize_curve(raw_curves.get(name, identity_curve())) for name in CHANNELS
+        )
+        matrix = np.asarray(data.get("matrix", np.eye(3)), dtype=np.float32).reshape(3, 3)
+        if not np.isfinite(matrix).all():
+            raise ValueError("the density matrix must be finite")
+        raw_density_bounds = data.get("density_bounds")
+        density_bounds = None
+        if raw_density_bounds is not None:
+            density_bounds = np.asarray(raw_density_bounds, dtype=np.float32).reshape(3, 2)
+            if not np.isfinite(density_bounds).all() or np.any(
+                density_bounds[:, 1] <= density_bounds[:, 0]
+            ):
+                raise ValueError("each density bound must have a finite low and high value")
+        raw_analysis_rect = data.get("analysis_rect")
+        analysis_rect = None
+        if raw_analysis_rect is not None:
+            values = np.asarray(raw_analysis_rect, dtype=np.float64).reshape(4)
+            left, top, right, bottom = (float(value) for value in values)
+            if (
+                not np.isfinite(values).all()
+                or left < 0.0
+                or top < 0.0
+                or right > 1.0
+                or bottom > 1.0
+                or right <= left
+                or bottom <= top
+            ):
+                raise ValueError(
+                    "the analysis rectangle must contain finite left, top, right, and bottom values inside the image"
+                )
+            analysis_rect = (left, top, right, bottom)
+        infrared_dust = str(data.get("infrared_dust", "off")).strip().lower()
+        if infrared_dust not in ("off", "normal", "fine"):
+            raise ValueError("infrared dust removal must be off, normal, or fine")
+        light = light_conversion.normalize_light(data.get("light", "tungsten"))
+        return cls(
+            curves=curves,
+            matrix=matrix,
+            density_bounds=density_bounds,
+            analysis_rect=analysis_rect,
+            cms=bool(data.get("cms", True)),
+            highlight_recovery=bool(data.get("highlight_recovery", False)),
+            enhancement=EnhancementSettings.from_mapping(data.get("enhancement")),
+            infrared_dust=infrared_dust,
+            light=light,
+        )
+
+
+@dataclass(frozen=True)
+class LightVariant:
+    """Nikon state for one light conversion of the raw negative."""
+
+    context: NikonFrameContext
+    builder: PrecalibrationBuilder
+    renderer: NikonRenderer
+    source_tables: Optional[np.ndarray]
+    meter_tables: Optional[np.ndarray]
+    source_base: np.ndarray
+    base_status: str = "roll"
+    slope_factors: Optional[np.ndarray] = None
+
+
+class NikonEditSession:
+    """A cached capture that can render interactive pre-inversion edits."""
+
+    def __init__(
+        self,
+        capture: Path,
+        draft_size: int = 280,
+        display_size: int = 1000,
+        editor_size: int = 1800,
+        source: Optional[np.ndarray] = None,
+        preview_sources: Optional[Mapping[str, np.ndarray]] = None,
+        density_bounds: Optional[np.ndarray] = None,
+        verify: bool = True,
+        cache_root: Optional[Path] = None,
+        bundle: Optional[CaptureBundle] = None,
+        frame_context: Optional[NikonFrameContext] = None,
+        preview_infrared_sources: Optional[Mapping[str, np.ndarray]] = None,
+        dust_cleaner: Optional[
+            Callable[[np.ndarray, np.ndarray, str, int, str], Tuple[np.ndarray, int]]
+        ] = None,
+        source_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        source_revision: str = "raw",
+        roll_conversion: Optional[roll_negative.RollConversion] = None,
+    ):
+        self.roll_conversion = roll_conversion
+        self.bundle = bundle or CaptureBundle.load(
+            capture, verify=verify, cache_root=cache_root
+        )
+        scan = self.bundle.manifest["scan"]
+        self._full_source_path = self.bundle.path(scan["file"])
+        self._full_source = None
+        self._full_infrared = None
+        self.infrared_sources: Dict[str, np.ndarray] = {}
+        self._cleaned_sources: Dict[Tuple[str, str], Tuple[np.ndarray, int]] = {}
+        self._dust_cleaner = dust_cleaner or _clean_rgb_ir
+        self._source_transform = source_transform
+        self.source_revision = str(source_revision)
+        self.scanner_model = str(
+            self.bundle.manifest.get("scanner", {}).get("model") or ""
+        )
+        self.scan_dpi = max(1, int(scan.get("dpi", 4000)))
+        self.infrared_available = scan.get("infrared_channel") == 3
+        self._prepared_density_bounds = None if density_bounds is None else np.asarray(
+            density_bounds, dtype=np.float32
+        ).reshape(3, 2)
+        self._absolute_density_bounds: Dict[str, np.ndarray] = {}
+        raw_shape = tuple(int(value) for value in scan.get("shape", ()))
+        if len(raw_shape) == 3 and raw_shape[2] >= 3:
+            raw_shape = (*raw_shape[:2], 3)
+        if preview_sources is not None:
+            if source is not None:
+                raise ValueError("source and preview_sources cannot both be set")
+            # Preview sources are an earlier session's `sources`, so they are
+            # already at Nikon Scan's exposures. `source` is the stored scan.
+            self.sources = {}
+            for quality in ("draft", "display", "editor"):
+                prepared = np.asarray(preview_sources[quality])[..., :3]
+                if prepared.dtype != np.uint16 or prepared.ndim != 3 or prepared.shape[2] != 3:
+                    raise TypeError(f"the {quality} source must be an H by W by 3 uint16 image")
+                self.sources[quality] = prepared
+            if preview_infrared_sources:
+                for quality in ("draft", "display", "editor"):
+                    prepared_ir = np.asarray(preview_infrared_sources[quality])
+                    if (
+                        prepared_ir.dtype != np.uint16
+                        or prepared_ir.ndim != 2
+                        or prepared_ir.shape != self.sources[quality].shape[:2]
+                    ):
+                        raise TypeError(
+                            f"the {quality} infrared source must match the RGB source"
+                        )
+                    self.infrared_sources[quality] = prepared_ir
+            self.full_source_shape = raw_shape or tuple(self.sources["editor"].shape)
+        else:
+            if source is None:
+                source = self._read_full_pixels()
+            else:
+                source = np.asarray(source)
+            if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] not in (3, 4):
+                raise TypeError("the source must be an H by W by 3 or 4 uint16 image")
+            if source.shape[2] == 4:
+                self._full_infrared = source[..., 3]
+                self.infrared_available = True
+            self._full_source = self._prepared_rgb(source[..., :3])
+            self.full_source_shape = tuple(self._full_source.shape)
+            targets = {
+                "draft": draft_size,
+                "display": display_size,
+                "editor": editor_size,
+            }
+            self.sources = build_pyramid(
+                self._full_source,
+                targets,
+            )
+            if self._full_infrared is not None:
+                self.infrared_sources = _infrared_pyramid(self._full_infrared, targets)
+        self.frame_context = frame_context or NikonFrameContext.from_capture(self.bundle)
+        self.precalibration_builder = PrecalibrationBuilder(self.frame_context)
+        self.nikon_renderer = NikonRenderer(self.frame_context)
+        context = self.frame_context
+        assets = self.precalibration_builder.assets
+        # These aliases preserve the public session surface during decomposition.
+        self.captured_exposures = context.captured_exposures
+        self.native_bits = context.native_bits
+        self.native_max = context.native_max
+        self.gamma = assets.gamma
+        self.builder_profile = context.profile
+        self.builder_capture = context.captured_builder_digest
+        self.meter_pixels = context.meter_pixels
+        self.rect = context.analysis_rect
+        self.startup_exposures = context.startup_exposures
+        self.meter_exposures = context.meter_exposures
+        self.reference = context.reference
+        self.span = context.span
+        self.master = assets.master
+        self.templates = assets.templates
+        self.fixed = assets.fixed
+        self.cms_supported = context.cms_supported
+        self.build_cache = self.precalibration_builder.cache
+        self.highlight_recovery_cache = NikonBuildCache(capacity=4)
+        self._light_variants: Dict[str, LightVariant] = {}
+
+    @property
+    def meter_linear(self) -> np.ndarray:
+        """Create the temporary linear meter view only when a caller requests it."""
+        return self.meter_pixels.astype(np.float32) / FS16
+
+    @property
+    def full_source(self) -> np.ndarray:
+        """Load full scan pixels only when full-detail work needs them."""
+        if self._full_source is None:
+            self._full_source = self._read_full_source()
+            source = self._full_source
+            self.full_source_shape = tuple(source.shape)
+        return self._full_source
+
+    @property
+    def full_infrared(self) -> Optional[np.ndarray]:
+        """Load the packed infrared plane only when dust removal needs it."""
+        if not self.infrared_available:
+            return None
+        if self._full_infrared is None:
+            pixels = self._read_full_pixels()
+            self._full_infrared = pixels[..., 3]
+            if self._full_source is None:
+                self._full_source = self._prepared_rgb(pixels[..., :3])
+        return self._full_infrared
+
+    def _read_full_pixels(self) -> np.ndarray:
+        """Map the packed RGB or RGBI image from disk."""
+        try:
+            source = np.asarray(tifffile.memmap(self._full_source_path, mode="r"))
+        except (OSError, ValueError):
+            source = np.asarray(tifffile.imread(self._full_source_path))
+        if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] not in (3, 4):
+            raise TypeError("the source must be an H by W by 3 or 4 uint16 image")
+        return source
+
+    def _read_full_source(self) -> np.ndarray:
+        """Map an uncompressed scan from disk and fall back to a normal TIFF read."""
+        return self._prepared_rgb(self._read_full_pixels()[..., :3])
+
+    def _prepared_rgb(self, rgb: np.ndarray) -> np.ndarray:
+        """Stored scan RGB as the Nikon reconstruction reads it.
+
+        The scan is first put at Nikon Scan's exposures (the LS-8000 scans each
+        channel at its own film base), then the optional source transform runs.
+        """
+        rgb = to_nikon_exposures(rgb, self.bundle.manifest)
+        return rgb if self._source_transform is None else self._source_transform(rgb)
+
+    @full_source.setter
+    def full_source(self, source: np.ndarray) -> None:
+        self._full_source = source
+        self.full_source_shape = tuple(source.shape)
+
+    def release_full_source(self) -> None:
+        """Release full scan pixels after reusable preview sources exist."""
+        self._full_source = None
+        self._full_infrared = None
+
+    def _preview_infrared(self, quality: str) -> np.ndarray:
+        infrared = self.infrared_sources.get(quality)
+        if infrared is not None:
+            return infrared
+        full = self.full_infrared
+        if full is None:
+            raise ValueError("this packed TIFF has no infrared channel")
+        targets = {
+            name: max(self.sources[name].shape[:2])
+            for name in ("draft", "display", "editor")
+        }
+        self.infrared_sources = _infrared_pyramid(full, targets)
+        return self.infrared_sources[quality]
+
+    def source_for(self, settings: EditSettings, quality: str) -> np.ndarray:
+        """Return raw RGB or an infrared-cleaned source for one render size."""
+        source = self.full_source if quality == "full" else self.sources[quality]
+        if settings.infrared_dust == "off":
+            return source
+        if not self.infrared_available:
+            raise ValueError("this packed TIFF has no infrared channel")
+        key = (quality, settings.infrared_dust)
+        if quality != "full" and key in self._cleaned_sources:
+            return self._cleaned_sources[key][0]
+        infrared = self.full_infrared if quality == "full" else self._preview_infrared(quality)
+        scale = max(source.shape[:2]) / max(1, max(self.full_source_shape[:2]))
+        dpi = max(1, int(round(self.scan_dpi * scale)))
+        cleaned = self._dust_cleaner(
+            source,
+            infrared,
+            self.scanner_model,
+            dpi,
+            settings.infrared_dust,
+        )
+        if quality != "full":
+            self._cleaned_sources[key] = cleaned
+        return cleaned[0]
+
+    @staticmethod
+    def _is_identity(settings: EditSettings) -> bool:
+        return PrecalibrationSettings.from_value(settings).is_identity
+
+    def set_roll_conversion(self, conversion: Optional[roll_negative.RollConversion]) -> None:
+        """Replace the roll film base and slope state, and drop converted state."""
+        self.roll_conversion = conversion
+        self._light_variants.clear()
+        self._absolute_density_bounds.clear()
+        # The highlight white point is measured on the converted pixels
+        self.highlight_recovery_cache = NikonBuildCache(capacity=4)
+
+    def _film_base_density(self) -> Tuple[np.ndarray, str]:
+        """Film base as -log10(linear) in this scan's exposure coordinate.
+
+        The roll base comes first. A channel with no roll value uses this
+        frame's own finder reading, and the status says so.
+        """
+        exposures = np.maximum(
+            np.asarray(self.frame_context.captured_exposures, dtype=np.float64), 1.0
+        )
+        roll_base = None
+        conversion = getattr(self, "roll_conversion", None)
+        if conversion is not None:
+            roll_base = np.asarray(conversion.base, dtype=np.float64)
+        if roll_base is not None and np.all(np.isfinite(roll_base)):
+            return roll_base - np.log10(exposures), "roll"
+        reading = roll_negative.find_film_base(
+            self.sources["editor"].astype(np.float64) / FS16
+        )
+        frame_base = -np.log10(np.clip(reading.value, 1.0 / FS16, 1.0))
+        if roll_base is None:
+            status = "frame" if reading.ok else f"frame ({reading.reason})"
+            return frame_base, status
+        merged = np.where(np.isfinite(roll_base), roll_base - np.log10(exposures), frame_base)
+        return merged, f"roll with frame fallback ({reading.reason})"
+
+    def light_variant(self, light: str) -> Optional[LightVariant]:
+        """Return the converted Nikon state, or None when nothing changes.
+
+        The light conversion, the roll slope match, and the test chart grey
+        line run on the raw negative before every other pre-calibration
+        control, in that order. Film base comes from the roll measurement when
+        it exists, otherwise from this frame's uncropped scan. The meter image
+        gets the same conversion in its own exposure coordinate, so Nikon
+        builds its tables from it.
+        """
+        light = light_conversion.normalize_light(light)
+        conversion = getattr(self, "roll_conversion", None)
+        factors = None if conversion is None else conversion.factors_for(light)
+        path = None if conversion is None else conversion.grey_line
+        shift = light_conversion.shift_for(light)
+        roll_base = None if conversion is None else np.asarray(conversion.base, dtype=np.float64)
+        has_roll_base = roll_base is not None and bool(np.any(np.isfinite(roll_base)))
+        if light == "tungsten" and factors is None and path is None and not has_roll_base:
+            return None
+        cached = self._light_variants.get(light)
+        if cached is not None:
+            return cached
+        context = self.frame_context
+        source_base, base_status = self._film_base_density()
+        meter_base = source_base + np.log10(
+            np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
+            / np.maximum(np.asarray(context.meter_exposures, dtype=np.float64), 1.0)
+        )
+        source_tables = meter_tables = None
+        if np.any(shift != 0.0):
+            source_tables = light_conversion.code_lut(source_base, shift)
+            meter_tables = light_conversion.code_lut(meter_base, shift)
+        if factors is not None:
+            source_tables = roll_negative.compose_tables(
+                source_tables, roll_negative.slope_lut(source_base, factors)
+            )
+            meter_tables = roll_negative.compose_tables(
+                meter_tables, roll_negative.slope_lut(meter_base, factors)
+            )
+        roll_black = None
+        if path is not None:
+            assets = self.precalibration_builder.assets
+            # The film base in the builder's density scale: start-up exposure
+            builder_base = source_base + np.log10(
+                np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
+                / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
+            )
+            source_tables = roll_negative.compose_tables(source_tables, grey_line_module.tables(
+                path, assets.master, assets.templates, source_base, builder_base
+            ))
+            meter_tables = roll_negative.compose_tables(meter_tables, grey_line_module.tables(
+                path, assets.master, assets.templates, meter_base, builder_base
+            ))
+            if conversion.roll_balance:
+                # The moved film base sits on Nikon's grey line: one exposure in all channels
+                moved = grey_line_module.moves(path, assets.master, assets.templates, builder_base)[2]
+                roll_black = tuple(float(v) for v in builder_base + moved[:, 0])
+        meter = context.meter_pixels if meter_tables is None else light_conversion.apply_lut(
+            context.meter_pixels, meter_tables
+        )
+        linear = meter.astype(np.float32) / FS16
+        reference = density_reference(linear, context.analysis_rect)
+        if base_status.startswith("roll"):
+            # The density axis starts at the roll's film base, after every
+            # conversion above, so each frame sits at its own exposure on one
+            # roll axis. The frame's thinnest pixel cancelled most of that
+            # (user report, 2026-10-30: a frame 1.87 EV over showed the same
+            # black and white points as the 0 EV frame).
+            reference = _converted_density(meter_base, meter_tables)
+        key_parts = (context.key, "light", light)
+        if conversion is not None:
+            key_parts += ("roll", conversion.fingerprint())
+        converted = replace(
+            context,
+            key=key_parts,
+            meter_pixels=meter,
+            reference=reference,
+            span=density_span(linear, context.analysis_rect, reference),
+            captured_builder_digest=None,
+            captured_tables=None,
+            captured_final_exposures=None,
+            roll_black=roll_black,
+            frame_balance=roll_black is None,
+        )
+        variant = LightVariant(
+            context=converted,
+            builder=PrecalibrationBuilder(converted),
+            renderer=NikonRenderer(converted),
+            source_tables=source_tables,
+            meter_tables=meter_tables,
+            source_base=source_base,
+            base_status=base_status,
+            slope_factors=factors,
+        )
+        self._light_variants[light] = variant
+        return variant
+
+    def light_only_source(self, source: np.ndarray, light: str) -> np.ndarray:
+        """Apply only the light conversion to raw 16-bit scan pixels.
+
+        The roll slope match and the grey line are left out, so a new grey
+        line is measured from the negative as scanned.
+        """
+        shift = light_conversion.shift_for(light)
+        if not np.any(shift != 0.0):
+            return source
+        source_base, _status = self._film_base_density()
+        return light_conversion.apply_lut(source, light_conversion.code_lut(source_base, shift))
+
+    def builder_film_base(self) -> np.ndarray:
+        """The film base in the builder's density scale (start-up exposure)."""
+        source_base, _status = self._film_base_density()
+        context = self.frame_context
+        return source_base + np.log10(
+            np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
+            / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
+        )
+
+    def light_source(self, source: np.ndarray, settings: EditSettings) -> np.ndarray:
+        """Apply the light conversion to raw 16-bit scan pixels."""
+        variant = self.light_variant(settings.light)
+        if variant is None or variant.source_tables is None:
+            return source
+        return light_conversion.apply_lut(source, variant.source_tables)
+
+    def renderer_for(self, settings: EditSettings) -> NikonRenderer:
+        variant = self.light_variant(settings.light)
+        return self.nikon_renderer if variant is None else variant.renderer
+
+    def precalibration_model(self, settings: EditSettings):
+        """Build Nikon's tables for these settings, including the light state."""
+        variant = self.light_variant(settings.light)
+        builder_ = self.precalibration_builder if variant is None else variant.builder
+        return builder_.build(settings)
+
+    def analysis_rectangle(self, settings: EditSettings) -> Tuple[int, int, int, int]:
+        """Return the selected meter rectangle in Nikon's inclusive coordinates."""
+        context = getattr(self, "frame_context", None)
+        if context is not None:
+            return context.analysis_rectangle(settings.analysis_rect)
+        if settings.analysis_rect is None:
+            return self.rect
+        height, width = self.meter_pixels.shape[:2]
+        left, top, right, bottom = settings.analysis_rect
+        column0 = min(width - 1, max(0, int(np.floor(left * width))))
+        row0 = min(height - 1, max(0, int(np.floor(top * height))))
+        column1 = min(width - 1, max(column0, int(np.ceil(right * width)) - 1))
+        row1 = min(height - 1, max(row0, int(np.ceil(bottom * height)) - 1))
+        return row0, column0, row1, column1
+
+    def default_analysis_rectangle(self) -> Tuple[float, float, float, float]:
+        """Return Nikon's captured meter rectangle as normalized image bounds."""
+        context = getattr(self, "frame_context", None)
+        if context is not None:
+            return context.default_analysis_rectangle()
+        height, width = self.meter_pixels.shape[:2]
+        row0, column0, row1, column1 = self.rect
+        return (
+            column0 / width,
+            row0 / height,
+            (column1 + 1) / width,
+            (row1 + 1) / height,
+        )
+
+    def _apply_nikon_tables(self, codes: np.ndarray, tables: np.ndarray) -> np.ndarray:
+        """Apply the completed Nikon tables and gamma to corrected scan codes."""
+        device16_tables = np.rint(
+            tables.astype(np.float32) * (FS16 / self.native_max)
+        ).astype(np.uint16)
+        rendered_tables = self.gamma[device16_tables]
+        native = get_native_core()
+        if native is not None:
+            return native.optimized_rgb16_lut(codes, rendered_tables)
+        return apply_rgb_tables_python(codes, rendered_tables)
+
+    def _correct(
+        self,
+        linear: np.ndarray,
+        settings: EditSettings,
+        reference: np.ndarray,
+        bits: int,
+        exposure: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        variant = self.light_variant(settings.light)
+        return correct_linear(
+            linear,
+            PrecalibrationSettings.from_value(settings),
+            reference,
+            self.span if variant is None else variant.context.span,
+            bits,
+            mixer=_mix_density_channels,
+        )
+
+    def _build(self, settings: EditSettings):
+        return self.precalibration_model(settings)
+
+    def _extended_gamma_tables(self, model) -> np.ndarray:
+        """Return the optional recovery tables from the shared Nikon renderer."""
+        return self.nikon_renderer.extended_tables(model)
+
+    def _corrected_codes(
+        self,
+        source: np.ndarray,
+        settings: EditSettings,
+        selected: np.ndarray,
+        final_reference: np.ndarray,
+    ) -> np.ndarray:
+        source_scale = np.float32(self.native_max / FS16)
+        exposure_ratio = np.asarray(
+            selected / self.captured_exposures, dtype=np.float32
+        ).reshape(3)
+        source = self.light_source(source, settings)
+        native_core = get_native_core()
+        if native_core is not None and self._is_identity(settings):
+            return native_core.scale_scan_codes(
+                source, source_scale, exposure_ratio, self.native_max
+            )
+        native = source.astype(np.float32) * source_scale
+        native *= exposure_ratio.reshape(1, 1, 3)
+        codes = np.clip(np.floor(native), 0, self.native_max).astype(np.uint16)
+        corrected = self._correct(
+            codes.astype(np.float32) / self.native_max,
+            settings,
+            final_reference,
+            self.native_bits,
+            selected,
+        )
+        return np.rint(corrected * self.native_max).astype(np.uint16)
+
+    def _highlight_headroom(
+        self,
+        settings: EditSettings,
+        selected: np.ndarray,
+        final_reference: np.ndarray,
+        extended_tables: np.ndarray,
+        bounds=None,
+        source: Optional[np.ndarray] = None,
+    ) -> float:
+        source = self.source_for(settings, "full") if source is None else source
+        if bounds is not None:
+            left, top, right, bottom = (float(value) for value in bounds)
+            height, width = source.shape[:2]
+            x0 = max(0, min(width - 1, int(np.floor(left * width))))
+            x1 = max(x0 + 1, min(width, int(np.ceil(right * width))))
+            y0 = max(0, min(height - 1, int(np.floor(top * height))))
+            y1 = max(y0 + 1, min(height, int(np.ceil(bottom * height))))
+            source = source[y0:y1, x0:x1]
+        pixel_count = source.shape[0] * source.shape[1]
+        step = max(1, int(np.ceil(np.sqrt(pixel_count / 2_000_000.0))))
+        source = source[::step, ::step]
+        samples = []
+        for row in range(0, source.shape[0], 128):
+            corrected_codes = self._corrected_codes(
+                source[row : row + 128], settings, selected, final_reference
+            )
+            values = np.stack(
+                [extended_tables[channel, corrected_codes[..., channel]] for channel in range(3)],
+                axis=-1,
+            )
+            samples.append(_stable_highlight_samples(np.max(values, axis=2)))
+        return _robust_highlight_headroom(np.concatenate(samples))
+
+    def _cached_highlight_headroom(
+        self,
+        settings: EditSettings,
+        selected: np.ndarray,
+        final_reference: np.ndarray,
+        extended_tables: np.ndarray,
+        bounds,
+        source: Optional[np.ndarray] = None,
+    ) -> float:
+        normalized_bounds = None if bounds is None else tuple(float(value) for value in bounds)
+        key = (
+            precalibration_key(
+                settings.curves,
+                settings.matrix,
+                settings.density_bounds,
+                settings.analysis_rect,
+            ),
+            settings.infrared_dust,
+            settings.light,
+            normalized_bounds,
+        )
+        value, _cached = self.highlight_recovery_cache.get_or_build(
+            key,
+            lambda: self._highlight_headroom(
+                settings,
+                selected,
+                final_reference,
+                extended_tables,
+                bounds,
+                source,
+            ),
+        )
+        return float(value)
+
+    def _render_inversion(
+        self,
+        source: np.ndarray,
+        settings: EditSettings,
+        recovery_bounds=None,
+    ):
+        model = self._build(settings)
+        parameters, preoutput, tables = model
+        selected = model.selected_exposures
+        final_reference = model.final_reference
+        renderer = self.renderer_for(settings)
+        corrected_codes = renderer.corrected_codes(self.light_source(source, settings), model)
+        if settings.highlight_recovery:
+            extended = self._extended_gamma_tables(model)
+            values = np.stack(
+                [extended[channel, corrected_codes[..., channel]] for channel in range(3)],
+                axis=-1,
+            )
+            if recovery_bounds is None:
+                headroom = _robust_highlight_headroom(np.max(values, axis=2))
+            else:
+                headroom = self._cached_highlight_headroom(
+                    settings, selected, final_reference, extended, recovery_bounds
+                )
+            output = np.rint(np.clip(values / headroom, 0.0, FS16)).astype(np.uint16)
+        else:
+            output = renderer.apply_tables(corrected_codes, model)
+        return output, parameters, preoutput, tables
+
+    @staticmethod
+    def apply_drag_stage(
+        image: np.ndarray,
+        settings: EditSettings,
+    ) -> np.ndarray:
+        """Return the DRAG result. Never change `image`.
+
+        Preview caches keep the inversion result and pass it here again for
+        each new ROC or GEM value. An in-place change would corrupt that
+        cached image and add every later change on top of it.
+        """
+        return apply_drag(image, settings.enhancement, in_place=False)
+
+    @staticmethod
+    def apply_dee_stage(
+        image: np.ndarray,
+        settings: EditSettings,
+    ) -> np.ndarray:
+        """Return the DEE result. Never change `image` (see `apply_drag_stage`)."""
+        return apply_dee(image, settings.enhancement, in_place=False)
+
+    def apply_cms_stage(
+        self,
+        image: np.ndarray,
+        settings: EditSettings,
+    ) -> np.ndarray:
+        if settings.cms:
+            return self.nikon_renderer.apply_cms(image)
+        return image
+
+    def _render_source(
+        self,
+        source: np.ndarray,
+        settings: EditSettings,
+        recovery_bounds=None,
+    ):
+        output, parameters, preoutput, tables = self._render_inversion(
+            source, settings, recovery_bounds=recovery_bounds
+        )
+        enhancement_started = perf_counter()
+        output = self.apply_drag_stage(output, settings)
+        output = self.apply_dee_stage(output, settings)
+        enhancement_ms = (perf_counter() - enhancement_started) * 1000.0
+        output = self.apply_cms_stage(output, settings)
+        return output, parameters, preoutput, tables, enhancement_ms
+
+    def render_preview_inversion(
+        self,
+        settings: EditSettings,
+        quality: str = "editor",
+        recovery_bounds=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Render through inversion and stop before digital enhancement."""
+        if quality not in self.sources:
+            raise ValueError("unknown preview quality")
+        started = perf_counter()
+        output, parameters, _preoutput, _tables = self._render_inversion(
+            self.source_for(settings, quality), settings, recovery_bounds=recovery_bounds
+        )
+        return output, {
+            "quality": quality,
+            "render_ms": (perf_counter() - started) * 1000.0,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "cms": False,
+            "enhancement": [],
+            "enhancement_ms": 0.0,
+        }
+
+    def render_preview_base(
+        self,
+        settings: EditSettings,
+        quality: str = "editor",
+        recovery_bounds=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        if quality not in self.sources:
+            raise ValueError("unknown preview quality")
+        started = perf_counter()
+        output, parameters, _preoutput, _tables, enhancement_ms = self._render_source(
+            self.source_for(settings, quality),
+            settings,
+            recovery_bounds=recovery_bounds,
+        )
+        return output, {
+            "quality": quality,
+            "render_ms": (perf_counter() - started) * 1000.0,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "cms": settings.cms,
+            "enhancement": list(settings.enhancement.active_names()),
+            "enhancement_ms": enhancement_ms,
+        }
+
+    def render_post_cms(
+        self,
+        settings: EditSettings,
+        quality: str = "draft",
+        recovery_bounds=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Render one preview through Nikon CMS at 16-bit precision.
+
+        This is the last nkcolor stage. The caller applies its own output
+        edits (curves, balance, LCH, grading) to this image.
+        """
+        if quality not in self.sources:
+            raise ValueError("unknown preview quality")
+        started = perf_counter()
+        output, parameters, _preoutput, tables, enhancement_ms = self._render_source(
+            self.source_for(settings, quality), settings, recovery_bounds=recovery_bounds
+        )
+        elapsed = (perf_counter() - started) * 1000.0
+        return output, {
+            "quality": quality,
+            "render_ms": elapsed,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "table_words_changed": int(np.count_nonzero(tables)),
+            "cms": settings.cms,
+            "enhancement": list(settings.enhancement.active_names()),
+            "enhancement_ms": enhancement_ms,
+        }
+
+    def render(
+        self,
+        settings: EditSettings,
+        quality: str = "draft",
+        recovery_bounds=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Render one 8-bit preview of the post-CMS image."""
+        output, metadata = self.render_post_cms(
+            settings, quality=quality, recovery_bounds=recovery_bounds
+        )
+        return rgb16_to_rgb8(output), metadata
+
+    def render_full_inversion(
+        self,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        recovery_bounds=None,
+        progress=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Render the Nikon inversion at full resolution; stop before DRAG.
+
+        This is the first Full detail stage. Its result does not depend on
+        ROC, GEM, DEE, CMS or output edits, so a caller can keep it and run
+        only the later stages again when one of those settings changes.
+        """
+        started = perf_counter()
+        if progress:
+            progress("building Nikon tables", 0.0)
+        model = self._build(settings)
+        parameters, _preoutput, tables = model
+        build_ms = (perf_counter() - started) * 1000.0
+        selected = model.selected_exposures
+        final_reference = model.final_reference
+        extended = None
+        headroom = 1.0
+        source_started = perf_counter()
+        full_source = self.source_for(settings, "full")
+        source_ms = (perf_counter() - source_started) * 1000.0
+        recovery_started = perf_counter()
+        if settings.highlight_recovery:
+            if progress:
+                progress("finding highlight white point", 0.0)
+            extended = self._extended_gamma_tables(model)
+            headroom = self._cached_highlight_headroom(
+                settings, selected, final_reference, extended, recovery_bounds, full_source
+            )
+        recovery_ms = (perf_counter() - recovery_started) * 1000.0
+        output = np.empty(full_source.shape, dtype=np.uint16)
+        inversion_ms = 0.0
+        height = full_source.shape[0]
+        rows = list(range(0, height, tile_rows))
+        if progress:
+            progress("inverting pixels", 0.0)
+        for row_index, row in enumerate(rows):
+            read_start = row
+            read_stop = min(height, row + tile_rows)
+            source = self.light_source(full_source[read_start:read_stop], settings)
+            stage_started = perf_counter()
+            corrected_codes = self.renderer_for(settings).corrected_codes(source, model)
+            if extended is not None:
+                values = np.stack(
+                    [extended[channel, corrected_codes[..., channel]] for channel in range(3)],
+                    axis=-1,
+                )
+                rendered = np.rint(np.clip(values / headroom, 0.0, FS16)).astype(np.uint16)
+            else:
+                rendered = self.renderer_for(settings).apply_tables(corrected_codes, model)
+            inversion_ms += (perf_counter() - stage_started) * 1000.0
+            output[row:read_stop] = rendered
+            if progress and (row_index % 4 == 0 or row_index + 1 == len(rows)):
+                progress("inverting pixels", (row_index + 1) / len(rows))
+        return output, {
+            "quality": "full-16-bit",
+            "render_ms": (perf_counter() - started) * 1000.0,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "highlight_recovery": settings.highlight_recovery,
+            "highlight_headroom": headroom,
+            "highlight_white_percentile": HIGHLIGHT_WHITE_PERCENTILE,
+            "highlight_block_size": HIGHLIGHT_BLOCK_SIZE,
+            "highlight_headroom_limit": MAX_HIGHLIGHT_HEADROOM,
+            "timings_ms": {
+                "builder": build_ms,
+                "source": source_ms,
+                "highlight_analysis": recovery_ms,
+                "inversion": inversion_ms,
+            },
+        }
+
+    def apply_full_enhancements(
+        self,
+        image: np.ndarray,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        progress=None,
+        in_place: bool = False,
+    ) -> Tuple[np.ndarray, Dict[str, float]]:
+        """Run Digital GEM, ROC and DEE on a full-resolution inversion.
+
+        Without `in_place`, `image` stays unchanged (a kept inversion result);
+        the first active processor makes the one working copy.
+        """
+        output = image
+        analysis_ms = 0.0
+        enhancement_ms = 0.0
+        if settings.enhancement.gem or settings.enhancement.roc:
+            if progress:
+                progress("analyzing Digital GEM and ROC", 0.0)
+            stage_started = perf_counter()
+            drag_analysis = analyze_drag(output, settings.enhancement)
+            analysis_ms += (perf_counter() - stage_started) * 1000.0
+            if progress:
+                progress("applying Digital GEM and ROC", 0.0)
+            stage_started = perf_counter()
+            output = apply_drag(
+                output,
+                settings.enhancement,
+                analysis=drag_analysis,
+                tile_rows=tile_rows,
+                in_place=in_place or output is not image,
+            )
+            enhancement_ms += (perf_counter() - stage_started) * 1000.0
+        if settings.enhancement.dee.enabled:
+            if progress:
+                progress("analyzing Digital DEE", 0.0)
+            stage_started = perf_counter()
+            dee_analysis = analyze_dee(output, settings.enhancement)
+            analysis_ms += (perf_counter() - stage_started) * 1000.0
+            if progress:
+                progress("applying Digital DEE", 0.0)
+            stage_started = perf_counter()
+            output = apply_dee(
+                output,
+                settings.enhancement,
+                analysis=dee_analysis,
+                tile_rows=tile_rows,
+                in_place=in_place or output is not image,
+            )
+            enhancement_ms += (perf_counter() - stage_started) * 1000.0
+        return output, {"enhancement_analysis": analysis_ms, "enhancement": enhancement_ms}
+
+    def apply_full_cms(
+        self,
+        image: np.ndarray,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        progress=None,
+        in_place: bool = False,
+    ) -> Tuple[np.ndarray, Dict[str, float], int]:
+        """Run Nikon CMS on a full-resolution image in parallel row tiles.
+
+        Without `in_place`, `image` stays unchanged and the result is one new
+        array. Returns the image, its timing, and the worker count.
+        """
+        if not settings.cms:
+            return image, {"cms": 0.0}, 0
+        stage_started = perf_counter()
+        output = image if in_place else np.empty_like(image)
+        rows = list(range(0, image.shape[0], tile_rows))
+        default_workers = 2 if os.name == "nt" else 4
+        requested_workers = int(os.environ.get("NKCOLOR_CMS_WORKERS", default_workers))
+        cms_workers = min(max(1, requested_workers), max(1, os.cpu_count() or 1), len(rows))
+
+        def apply_cms(row: int):
+            stop = min(row + tile_rows, image.shape[0])
+            return row, stop, self.nikon_renderer.apply_cms(
+                image[row:stop], workers=1
+            )
+
+        if cms_workers == 1:
+            for row_index, row in enumerate(rows):
+                start, stop, rendered = apply_cms(row)
+                output[start:stop] = rendered
+                if progress and (row_index % 2 == 0 or row_index + 1 == len(rows)):
+                    progress("applying Nikon CMS", (row_index + 1) / len(rows))
+        else:
+            with ThreadPoolExecutor(max_workers=cms_workers) as pool:
+                for row_index, (start, stop, rendered) in enumerate(pool.map(apply_cms, rows)):
+                    output[start:stop] = rendered
+                    if progress and (row_index % 2 == 0 or row_index + 1 == len(rows)):
+                        progress("applying Nikon CMS", (row_index + 1) / len(rows))
+        return output, {"cms": (perf_counter() - stage_started) * 1000.0}, cms_workers
+
+    def render_full_base(
+        self,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        recovery_bounds=None,
+        progress=None,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Render the Nikon pipeline at full resolution and keep 16-bit pixels.
+
+        One full-frame array: each stage after the inversion works in place.
+        """
+        started = perf_counter()
+        output, metadata = self.render_full_inversion(
+            settings, tile_rows=tile_rows, recovery_bounds=recovery_bounds, progress=progress
+        )
+        output, enhancement_timings = self.apply_full_enhancements(
+            output, settings, tile_rows=tile_rows, progress=progress, in_place=True
+        )
+        output, cms_timings, cms_workers = self.apply_full_cms(
+            output, settings, tile_rows=tile_rows, progress=progress, in_place=True
+        )
+        if progress:
+            progress("complete", 1.0)
+        return output, full_base_metadata(
+            metadata, settings, enhancement_timings, cms_timings, cms_workers,
+            render_ms=(perf_counter() - started) * 1000.0,
+        )
+
+    def density_view(self, light: str) -> Tuple[Optional[np.ndarray], np.ndarray]:
+        """The pixel tables and the reference of the density axis in this light.
+
+        The axis shows the negative as the pre-calibration controls see it:
+        after the light conversion, the roll slope match, and the test chart
+        grey line, measured from the same reference the density curves use.
+        """
+        variant = self.light_variant(light)
+        exposure = np.log10(
+            np.maximum(self.captured_exposures, 1.0)
+            / np.maximum(self.meter_exposures, 1.0)
+        )
+        if variant is None:
+            return None, self.reference - exposure
+        return variant.source_tables, variant.context.reference - exposure
+
+    def _density_source(self, source: np.ndarray, tables: Optional[np.ndarray]) -> np.ndarray:
+        return source if tables is None else light_conversion.apply_lut(source, tables)
+
+    def absolute_density_bounds(self, light: str = "tungsten") -> np.ndarray:
+        light = light_conversion.normalize_light(light)
+        cached = self._absolute_density_bounds.get(light)
+        if cached is not None:
+            return cached.copy()
+        tables, reference = self.density_view(light)
+        bounds, _reference = shared_relative_density_bounds(
+            self._density_source(self.sources["display"], tables),
+            source_max=FS16,
+            reference=reference,
+        )
+        self._absolute_density_bounds[light] = bounds
+        return bounds.copy()
+
+    def density_bounds_for_crop(self, crop_bounds, light: str = "tungsten") -> np.ndarray:
+        tables, reference = self.density_view(light)
+        bounds, _reference = shared_relative_density_bounds(
+            self._density_source(crop_normalized(self.sources["display"], crop_bounds), tables),
+            source_max=FS16,
+            reference=reference,
+        )
+        return bounds
+
+    def histograms(
+        self, bins: int = 128, density_bounds=None, crop_bounds=None, light: str = "tungsten"
+    ) -> Dict[str, object]:
+        bounds = self.absolute_density_bounds(light) if density_bounds is None else np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
+        tables, reference = self.density_view(light)
+        source = self.sources["display"]
+        if crop_bounds is not None:
+            source = crop_normalized(source, crop_bounds)
+        source = self._density_source(source, tables)
+        density = -np.log10(np.clip(source.astype(np.float32) / FS16, 1.0 / self.native_max, 1.0))
+        density -= reference.reshape(1, 1, 3)
+        payload: Dict[str, object] = {"bounds": bounds.tolist()}
+        for channel, name in enumerate(CHANNELS):
+            low, high = bounds[channel]
+            counts, _ = np.histogram(density[..., channel], bins=bins, range=(float(low), float(high)))
+            visible = counts.astype(np.float64)
+            payload[name] = (visible / visible.max() if visible.max() else visible).tolist()
+        return payload
+
+    def density_at(self, x: float, y: float, density_bounds, light: str = "tungsten") -> list[float]:
+        """Return one editor-preview pixel on the shared density axis."""
+        source = self.sources["editor"]
+        height, width = source.shape[:2]
+        column = min(width - 1, max(0, int(float(x) * width)))
+        row = min(height - 1, max(0, int(float(y) * height)))
+        tables, reference = self.density_view(light)
+        pixel = self._density_source(source[row : row + 1, column : column + 1], tables)[0, 0]
+        linear = pixel.astype(np.float32) / FS16
+        density = -np.log10(np.clip(linear, 1.0 / self.native_max, 1.0))
+        density -= reference
+        bounds = np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
+        return ((density - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])).tolist()
+
+    def builder_view(self, settings: EditSettings, channel: int) -> Dict[str, object]:
+        parameters, preoutput, tables = self._build(settings)
+        sample = np.linspace(0, FS16, 257).astype(np.int64)
+        final_sample = np.linspace(0, self.native_max, 257).astype(np.int64)
+        return {
+            "channel": CHANNELS[channel],
+            "characteristic": np.column_stack(
+                (parameters.control_x[channel], parameters.control_y[channel])
+            ).tolist(),
+            "intermediate": np.column_stack(
+                (sample / FS16, preoutput[channel, sample].astype(np.float64) / FS16)
+            ).tolist(),
+            "final": np.column_stack(
+                (
+                    final_sample / self.native_max,
+                    tables[channel, final_sample].astype(np.float64) / self.native_max,
+                )
+            ).tolist(),
+            "exposure": int(parameters.final_exposures[channel]),
+            "values": [float(value) for value in parameters.curve_scalars()[channel]],
+        }
+
+
+def full_base_metadata(
+    inversion: Dict[str, object],
+    settings: "EditSettings",
+    enhancement_timings: Dict[str, float],
+    cms_timings: Dict[str, float],
+    cms_workers: int,
+    render_ms: float,
+) -> Dict[str, object]:
+    """Combine the Full detail stage records into the base-image metadata."""
+    metadata = dict(inversion)
+    metadata["render_ms"] = render_ms
+    metadata["cms"] = settings.cms
+    metadata["enhancement"] = list(settings.enhancement.active_names())
+    metadata["timings_ms"] = {
+        **dict(inversion.get("timings_ms", {})),
+        "enhancement_analysis": enhancement_timings["enhancement_analysis"],
+        "enhancement": enhancement_timings["enhancement"],
+        "cms": cms_timings["cms"],
+    }
+    metadata["cms_workers"] = cms_workers
+    return metadata

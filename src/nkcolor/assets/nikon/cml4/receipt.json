@@ -1,0 +1,99 @@
+{
+  "format": "nikon-cml4-direct-nksrgb-v1",
+  "source_capture": "nikon-cml4-nksrgb-20260902-201544.zip",
+  "capture": {
+    "format": "nikon-cml4-nksrgb-runtime-v1",
+    "input_profile": "NKLch.icm",
+    "output_profile": "NksRGB.icm",
+    "input_bits": 16,
+    "output_bits": 16,
+    "intent": 0,
+    "proof_mode": 1,
+    "reference_check": "NKLch to NKAdobe input and output tables matched byte-for-byte",
+    "normalized_color_table_saved": false,
+    "raw_evaluator_saved": true,
+    "curve_layout": [
+      3,
+      65536
+    ],
+    "clut_layout": [
+      32,
+      32,
+      32,
+      4
+    ],
+    "sample_type": "little-endian uint16",
+    "validation_pixels": 4096
+  },
+  "exact_stage2_validation": {
+    "mismatched_u16": 0,
+    "total_u16": 12288,
+    "max_abs": 0,
+    "mae": 0.0
+  },
+  "adobe_reference_rgb_mismatches": 0,
+  "preview_grid": 64,
+  "preview_random_pixels": 100000,
+  "preview_error": {
+    "mismatched_u16": 266151,
+    "total_u16": 300000,
+    "max_abs": 1379,
+    "mae": 11.192066666666667,
+    "rmse": 35.25414689555448,
+    "rmse_percent_full_scale": 0.05379437994286179
+  },
+  "files": {
+    "lch-atan-u16le.bin": {
+      "bytes": 16386,
+      "sha256": "56b8ac82456941a0a8aad6d7de2c79b21785529037b504582731ce6abcd143b1"
+    },
+    "lch-sincos-i16le.bin": {
+      "bytes": 262148,
+      "sha256": "dc8e71681bc46e60e33448171865fc96770dc17d3cfd0db835f6173e6fed7a35"
+    },
+    "lch-reciprocal-u16le.bin": {
+      "bytes": 131074,
+      "sha256": "6959ef7deeb57dc96eb4653fe13b4d37fcb4250c28be15654b8e8dd236849042"
+    },
+    "cml4-stage1-input-lut0.bin": {
+      "bytes": 393216,
+      "sha256": "1a487c024ceaf83018c8ab0e405e9c12b25a0500a2ae6e3465e20b29638729d7"
+    },
+    "cml4-stage1-clut0.bin": {
+      "bytes": 262144,
+      "sha256": "a2abbc1e76dc037e6b364a58b483ddf01b9dde7c0e072f85885cb1f8c9dcbf1c"
+    },
+    "cml4-stage1-output-lut0.bin": {
+      "bytes": 393216,
+      "sha256": "fe87ce159ec126597f9fb605b57cebec9b0264da1ca16d1725efe34db2e4fd2b"
+    },
+    "cml4-stage2-input-lut0.bin": {
+      "bytes": 393216,
+      "sha256": "60fa510492f2adad2be9b00107b3d7ed7188a798f29748c3401560b70be3a248"
+    },
+    "cml4-stage2-clut0.bin": {
+      "bytes": 262144,
+      "sha256": "89777ab653d97c4047002b9e748eb4ace30881d3f076017cc62933727ab2eff8"
+    },
+    "cml4-stage2-output-lut0.bin": {
+      "bytes": 393216,
+      "sha256": "c07830f4327f952f4cf592f18029cd13f5386059b9a4a0680863a9d145215b1b"
+    },
+    "validation-source-u16le.bin": {
+      "bytes": 24576,
+      "sha256": "dbf98cbad687f4919104a5071765a44ea22982c30c223947b5c3d5fa13018acb"
+    },
+    "validation-expected-u16le.bin": {
+      "bytes": 24576,
+      "sha256": "e7411090c2b27ae007073d38d235d01cbbf37f6be4fc1701d5d4ab83adcd1c4e"
+    },
+    "NksRGB.icm": {
+      "bytes": 8636,
+      "sha256": "9d0774f002bc0238173d688dab55ecf2b093f8a257310e05b5887c6722c8798d"
+    }
+  },
+  "preview_lut": {
+    "bytes": 1572992,
+    "sha256": "6cbd0a799786dffa909c56ce6abe7203161bdca799ca901702b7bd489d314bbd"
+  }
+}

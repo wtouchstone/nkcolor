@@ -1,0 +1,11 @@
+{
+  "format": "nkcolor-phase0-output-hashes-v1",
+  "nikon_tables": {
+    "ls50_builder_tables_u16le": "a41b1ab7e066f96f891017f16fa2ebef22100408fd4ff10f6f15971dc44de36d",
+    "ls8000_builder_tables_u16le": "e3ab7d4c27372b8e613c2858d8aaa9132744820f0e9c5fd065af3560c7582898"
+  },
+  "pixels": {
+    "ls50_cms_off_display_u8": "bfdd123d27873d38346dc36b72381f795e4132eb44384bf1328fea0af96300bd",
+    "ls50_cms_on_full_u16": "cc38d64d0750fac48f6c088ec580769e5823d1a25291af71a516c08405e77b9e"
+  }
+}
