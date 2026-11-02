@@ -237,7 +237,7 @@ def test_serialized_calibration_is_validated():
     multi, single, _clean, geometry = _pair()
     value = calibrate_banding_pair(multi, single, geometry).to_mapping()
     for change in (
-        {"version": 2},
+        {"version": 3},
         {"ccd_rows": 1},
         {"address_knots": [1024, 512, 1536]},
         {"registration": [1]},
@@ -249,7 +249,7 @@ def test_serialized_calibration_is_validated():
     with pytest.raises(ValueError, match="zero mean"):
         BandingCalibration.from_mapping(shifted)
     with pytest.raises(ValueError):
-        BandingCalibration.from_mapping({"version": 3})
+        BandingCalibration.from_mapping({"version": 4})
 
 
 def test_the_ccd_record_reads_what_nkscan_writes(tmp_path):

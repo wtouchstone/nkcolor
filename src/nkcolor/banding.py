@@ -28,7 +28,9 @@ from typing import Any, Mapping, Optional, Tuple
 import numpy as np
 
 
-_VERSION = 3
+#: 4 (2026-11-01): nkscan now keeps each CCD row's gain under its curve's
+#: first point. Version 3 calibrations measured those levels uncorrected.
+_VERSION = 4
 _CHANNELS = 3
 #: Scanner addresses between two calibration points along the CCD. The points
 #: sit on multiples of this, so calibrations of other windows line up.
