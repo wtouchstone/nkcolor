@@ -270,6 +270,7 @@ class NikonEditSession:
         source_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
         source_revision: str = "raw",
         roll_conversion: Optional[roll_negative.RollConversion] = None,
+        raw_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ):
         self.roll_conversion = roll_conversion
         self.bundle = bundle or CaptureBundle.load(
@@ -283,6 +284,10 @@ class NikonEditSession:
         self._cleaned_sources: Dict[Tuple[str, str], Tuple[np.ndarray, int]] = {}
         self._dust_cleaner = dust_cleaner or _clean_rgb_ir
         self._source_transform = source_transform
+        # Runs on the stored scan RGB before anything else, such as banding
+        # correction. A session with one keeps its full pixels (see
+        # release_full_source) because they cost a full correction to rebuild.
+        self._raw_transform = raw_transform
         self.source_revision = str(source_revision)
         self.scanner_model = str(
             self.bundle.manifest.get("scanner", {}).get("model") or ""
@@ -412,9 +417,12 @@ class NikonEditSession:
     def _prepared_rgb(self, rgb: np.ndarray) -> np.ndarray:
         """Stored scan RGB as the Nikon reconstruction reads it.
 
-        The scan is first put at Nikon Scan's exposures (the LS-8000 scans each
-        channel at its own film base), then the optional source transform runs.
+        The optional raw transform runs first, on the stored values. The scan is
+        then put at Nikon Scan's exposures (the LS-8000 scans each channel at
+        its own film base), then the optional source transform runs.
         """
+        if self._raw_transform is not None:
+            rgb = self._raw_transform(np.asarray(rgb))
         rgb = to_nikon_exposures(rgb, self.bundle.manifest)
         return rgb if self._source_transform is None else self._source_transform(rgb)
 
@@ -425,6 +433,8 @@ class NikonEditSession:
 
     def release_full_source(self) -> None:
         """Release full scan pixels after reusable preview sources exist."""
+        if self._raw_transform is not None:
+            return
         self._full_source = None
         self._full_infrared = None
 
