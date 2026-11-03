@@ -28,6 +28,9 @@ class PrecalibrationSettings:
     matrix: np.ndarray
     density_bounds: Optional[np.ndarray]
     analysis_rect: Optional[Tuple[float, float, float, float]]
+    # Not Nikon's: the editor's manual red and blue balance shifts. None runs
+    # Nikon's own per-frame colour balance.
+    inversion_balance: Optional[Tuple[float, float]] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "curves", tuple(tuple(curve) for curve in self.curves))
@@ -44,6 +47,12 @@ class PrecalibrationSettings:
                 "analysis_rect",
                 tuple(float(value) for value in self.analysis_rect),
             )
+        if self.inversion_balance is not None:
+            object.__setattr__(
+                self,
+                "inversion_balance",
+                tuple(float(value) for value in self.inversion_balance),
+            )
 
     @classmethod
     def from_value(cls, value: object) -> "PrecalibrationSettings":
@@ -54,6 +63,7 @@ class PrecalibrationSettings:
             matrix=np.asarray(getattr(value, "matrix"), dtype=np.float32),
             density_bounds=getattr(value, "density_bounds", None),
             analysis_rect=getattr(value, "analysis_rect", None),
+            inversion_balance=getattr(value, "inversion_balance", None),
         )
 
     @property
@@ -177,6 +187,7 @@ class PrecalibrationBuilder:
             settings.matrix,
             settings.density_bounds,
             settings.analysis_rect,
+            settings.inversion_balance,
         )
 
         def make_model() -> PrecalibrationModel:
@@ -210,6 +221,7 @@ class PrecalibrationBuilder:
                 balance=context.frame_balance,
                 variant=context.profile.variant,
                 black_densities=context.roll_black,
+                balance_shifts=settings.inversion_balance,
             )
             preoutput = builder.build_preoutput_tables(parameters)
             tables = builder.finish_builder_tables(
@@ -219,7 +231,9 @@ class PrecalibrationBuilder:
                 output_bits=context.native_bits,
             )
             if context.captured_tables is not None and settings.is_identity and (
-                settings.density_bounds is None and settings.analysis_rect is None
+                settings.density_bounds is None
+                and settings.analysis_rect is None
+                and settings.inversion_balance is None
             ):
                 if parameters.final_exposures != context.captured_final_exposures:
                     raise ValueError("rebuilt Nikon scan exposures do not match the capture")

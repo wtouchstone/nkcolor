@@ -293,3 +293,33 @@ def test_black_point_override_keeps_nikon_exact_by_default_and_moves_only_the_bl
     assert np.array_equal(moved.high_density, exact.high_density)
     assert np.array_equal(moved.control_x, exact.control_x)
     assert np.all(moved.channel_end > exact.channel_end)
+
+
+def test_balance_override_keeps_nikon_exact_by_default_and_moves_only_red_and_blue():
+    """The editor's manual colour balance (2026-11-02) is optional; without it
+    the builder stays Nikon's. With Nikon's own shifts it gives Nikon's result."""
+    before, raw_pixels, characteristic, _result, _after, _tables = _read_builder_fixture()
+    width, height = struct.unpack_from("<2I", before, 0)
+    rect = struct.unpack_from("<4I", before, 8)
+    base_exposures = struct.unpack_from("<3I", before, 0x1C)
+    meter_exposures = struct.unpack_from("<3I", before, 0x28)
+    pixels = np.frombuffer(raw_pixels + b"\0\0", dtype="<u2").reshape(height, width, 4)[:, :, :3].copy()
+    ranges = nikonmd3.analyze_prescan(pixels, exposure=base_exposures, densities=nikonmd3.DEFAULT_DENSITIES, rect=rect)
+    resource = np.frombuffer(characteristic, dtype="<f8").reshape(4, 32)
+    args = (resource[0], resource[1:], nikonmd3.DEFAULT_DENSITIES, ranges, base_exposures, meter_exposures)
+    exact = nikonmd3.derive_builder_parameters(*args)
+    red_shift = float(np.median(exact.control_y[1] - exact.control_y[0]))
+    blue_shift = float(np.median(exact.control_y[2] - exact.control_y[1]))
+    same = nikonmd3.derive_builder_parameters(*args, balance_shifts=(red_shift, blue_shift))
+    assert np.allclose(same.control_y, exact.control_y, rtol=0.0, atol=1e-12)
+    assert np.array_equal(
+        nikonmd3.build_preoutput_tables(same), nikonmd3.build_preoutput_tables(exact)
+    )
+    off = nikonmd3.derive_builder_parameters(*args, balance=False)
+    zero = nikonmd3.derive_builder_parameters(*args, balance_shifts=(0.0, 0.0))
+    assert np.array_equal(zero.control_y, off.control_y)
+    assert np.array_equal(zero.control_y[1], exact.control_y[1])
+    moved = nikonmd3.derive_builder_parameters(*args, balance_shifts=(red_shift + 0.1, blue_shift))
+    assert np.allclose(moved.control_y[0], exact.control_y[0] - 0.1, rtol=0.0, atol=1e-12)
+    assert np.array_equal(moved.control_y[1], exact.control_y[1])
+    assert np.allclose(moved.control_y[2], exact.control_y[2], rtol=0.0, atol=1e-12)

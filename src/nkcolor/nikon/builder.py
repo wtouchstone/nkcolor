@@ -528,6 +528,7 @@ def derive_builder_parameters(
     balance: bool = True,
     variant: BuilderVariant = SMALL_SCANNER_BUILDER,
     black_densities: Optional[Sequence[float]] = None,
+    balance_shifts: Optional[Tuple[float, float]] = None,
 ) -> BuilderParameters:
     """Transcribe the table setup in ``LS5000.md3:0x10011840``.
 
@@ -540,6 +541,11 @@ def derive_builder_parameters(
     chart correction) sets each channel's black point to the roll's film base
     in the builder's density scale, in place of the frame's thinnest meter
     pixel. The default None keeps Nikon's exact result.
+
+    ``balance_shifts`` is not Nikon's either: the editor's manual colour
+    balance (user request, 2026-11-02) gives the red and blue shifts in place
+    of the ones ``_balance_offsets`` measures. The default None keeps Nikon's
+    exact result.
     """
     base = np.asarray(base_exposures, dtype=np.float64).reshape(3)
     meter = np.asarray(meter_exposures, dtype=np.float64).reshape(3)
@@ -576,7 +582,9 @@ def derive_builder_parameters(
         )
         for c in range(3)
     ])
-    if balance:
+    if balance_shifts is not None:
+        red_shift, blue_shift = (float(value) for value in balance_shifts)
+    elif balance:
         red_shift, blue_shift = _balance_offsets(
             balanced_low_y - anchor_y,
             balanced_high_y - anchor_y,

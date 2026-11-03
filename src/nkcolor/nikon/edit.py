@@ -143,6 +143,9 @@ class EditSettings:
     enhancement: EnhancementSettings = EnhancementSettings()
     infrared_dust: str = "off"
     light: str = "tungsten"
+    # The builder's red and blue balance shifts when the user turns Nikon's
+    # colour balance off (user request, 2026-11-02). None runs Nikon's own.
+    inversion_balance: Optional[Tuple[float, float]] = None
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
@@ -185,6 +188,7 @@ class EditSettings:
         if infrared_dust not in ("off", "normal", "fine"):
             raise ValueError("infrared dust removal must be off, normal, or fine")
         light = light_conversion.normalize_light(data.get("light", "tungsten"))
+        inversion_balance = _inversion_balance(data.get("inversion_balance"))
         return cls(
             curves=curves,
             matrix=matrix,
@@ -195,7 +199,38 @@ class EditSettings:
             enhancement=EnhancementSettings.from_mapping(data.get("enhancement")),
             infrared_dust=infrared_dust,
             light=light,
+            inversion_balance=inversion_balance,
         )
+
+
+#: The largest manual balance value, in the builder's density units. Nikon's
+#: own values on the LS-8000 captures: red +0.13 to +0.24, blue -0.02 to +0.06.
+INVERSION_BALANCE_LIMIT = 0.5
+
+
+def _inversion_balance(value: object) -> Optional[Tuple[float, float]]:
+    """Read ``{"nikon": bool, "red": value, "blue": value}`` as builder shifts.
+
+    Positive red or blue makes the image more red or more blue (measured on
+    the LS-8000 capture, ``diagnostics/inversion-balance/direction.py``). The
+    builder lowers its red curve by its red shift and raises its blue curve by
+    its blue shift, so red changes sign here.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("the inversion balance must be an object")
+    if bool(value.get("nikon", True)):
+        return None
+    shifts = []
+    for name in ("red", "blue"):
+        shift = float(value.get(name, 0.0))
+        if not np.isfinite(shift) or abs(shift) > INVERSION_BALANCE_LIMIT:
+            raise ValueError(
+                f"the {name} balance shift must be from {-INVERSION_BALANCE_LIMIT} to {INVERSION_BALANCE_LIMIT}"
+            )
+        shifts.append(shift)
+    return -shifts[0], shifts[1]
 
 
 @dataclass(frozen=True)
@@ -746,6 +781,7 @@ class NikonEditSession:
                 settings.matrix,
                 settings.density_bounds,
                 settings.analysis_rect,
+                settings.inversion_balance,
             ),
             settings.infrared_dust,
             settings.light,
@@ -1221,6 +1257,19 @@ class NikonEditSession:
             ).tolist(),
             "exposure": int(parameters.final_exposures[channel]),
             "values": [float(value) for value in parameters.curve_scalars()[channel]],
+            "nikon_balance": self.nikon_balance(settings),
+        }
+
+    def nikon_balance(self, settings: EditSettings) -> Dict[str, float]:
+        """Nikon's own balance for this frame, in the editor's red and blue scale.
+
+        Positive red or blue makes the image more red or more blue. Red is the
+        negative of the builder's red shift; blue is its blue shift.
+        """
+        control_y = self.precalibration_model(replace(settings, inversion_balance=None)).parameters.control_y
+        return {
+            "red": float(np.median(control_y[0] - control_y[1])),
+            "blue": float(np.median(control_y[2] - control_y[1])),
         }
 
 

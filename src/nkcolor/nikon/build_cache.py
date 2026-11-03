@@ -31,6 +31,7 @@ def precalibration_key(
     matrix: np.ndarray,
     density_bounds: Optional[np.ndarray],
     analysis_rect=None,
+    inversion_balance=None,
 ) -> Tuple[Hashable, ...]:
     """Return the settings that can change Nikon's meter and builder stages."""
     return (
@@ -40,6 +41,7 @@ def precalibration_key(
         if density_bounds is None
         else np.asarray(density_bounds, dtype=np.float32).reshape(3, 2).tobytes(),
         None if analysis_rect is None else tuple(float(value) for value in analysis_rect),
+        None if inversion_balance is None else tuple(float(value) for value in inversion_balance),
     )
 
 

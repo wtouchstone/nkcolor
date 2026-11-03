@@ -526,3 +526,20 @@ def test_highlight_recovery_changes_the_cms_preview_inside_the_real_crop():
     )
 
     assert not np.array_equal(recovered, exact)
+
+
+def test_inversion_balance_reads_the_editor_scale_as_builder_shifts():
+    """Positive red or blue means more red or blue; the builder lowers its red
+    curve by its red shift, so red changes sign (user request, 2026-11-02)."""
+    assert EditSettings.from_mapping({}).inversion_balance is None
+    assert EditSettings.from_mapping(
+        {"inversion_balance": {"nikon": True, "red": 0.3, "blue": 0.1}}
+    ).inversion_balance is None
+    settings = EditSettings.from_mapping(
+        {"inversion_balance": {"nikon": False, "red": 0.2, "blue": -0.05}}
+    )
+    assert settings.inversion_balance == (-0.2, -0.05)
+    with pytest.raises(ValueError, match="red balance shift"):
+        EditSettings.from_mapping({"inversion_balance": {"nikon": False, "red": 1.5}})
+    with pytest.raises(ValueError, match="must be an object"):
+        EditSettings.from_mapping({"inversion_balance": [0.1, 0.2]})
