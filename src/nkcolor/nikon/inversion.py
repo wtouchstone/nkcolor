@@ -13,7 +13,7 @@ from .assets import DEFAULT_ASSET_CACHE, NikonAssetCache
 from .cml4 import NikonCML4
 from .frame_context import NikonFrameContext
 from .lookup import apply_rgb_tables_python
-from .precalibration import PrecalibrationModel, correct_linear
+from .precalibration import PrecalibrationModel, correct_linear, native_precalibration
 from .profiles import FS16
 
 
@@ -52,6 +52,15 @@ class NikonRenderer:
                 exposure_ratio,
                 context.native_max,
             )
+        precalibration = native_precalibration()
+        if precalibration is not None:
+            correction = precalibration.correction_arguments(
+                model.settings, model.final_reference, context.span, context.native_bits
+            )
+            if correction is not None:
+                return precalibration.corrected_codes(
+                    source, correction, source_scale, exposure_ratio, context.native_max
+                )
         native = source.astype(np.float32) * source_scale
         native *= exposure_ratio.reshape(1, 1, 3)
         codes = np.clip(np.floor(native), 0, context.native_max).astype(np.uint16)

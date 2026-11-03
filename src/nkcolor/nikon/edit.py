@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile
@@ -57,6 +57,30 @@ _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
 from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, correct_linear
 from .profiles import CHANNELS, FS16
+
+
+class _PreviewSources(dict):
+    """Preview sources; a size not built yet is built when first read.
+
+    Roll analysis opens frames with no preview built (2026-11-03): Auto
+    neutralize needs none and Analyze roll one. ``in`` answers for sizes not
+    built yet, so render code that checks a quality still works.
+    """
+
+    def __init__(self, built: Mapping[str, np.ndarray], pending: Mapping[str, int], build):
+        super().__init__(built)
+        self._pending = dict(pending)
+        self._build = build
+
+    def __missing__(self, quality: str) -> np.ndarray:
+        if quality not in self._pending:
+            raise KeyError(quality)
+        value = self._build(self._pending.pop(quality))
+        self[quality] = value
+        return value
+
+    def __contains__(self, quality: object) -> bool:
+        return dict.__contains__(self, quality) or quality in self._pending
 
 
 def _infrared_pyramid(
@@ -114,6 +138,9 @@ def _mix_density_channels(relative: np.ndarray, matrix: np.ndarray) -> np.ndarra
             + matrix[output, 2] * relative[..., 2]
         )
     return mixed
+
+
+_mix_density_channels.same_as_mix_density_channels = True
 
 
 def _converted_density(base: np.ndarray, tables: Optional[np.ndarray]) -> np.ndarray:
@@ -271,7 +298,12 @@ class NikonEditSession:
         source_revision: str = "raw",
         roll_conversion: Optional[roll_negative.RollConversion] = None,
         raw_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        preview_qualities: Optional[Iterable[str]] = None,
     ):
+        """``preview_qualities`` names the preview sizes built now; the others
+        are built when first read. None builds all three. With none built
+        and no ``source``, the full scan is read only when a caller needs it.
+        """
         self.roll_conversion = roll_conversion
         self.bundle = bundle or CaptureBundle.load(
             capture, verify=verify, cache_root=cache_root
@@ -326,27 +358,38 @@ class NikonEditSession:
                     self.infrared_sources[quality] = prepared_ir
             self.full_source_shape = raw_shape or tuple(self.sources["editor"].shape)
         else:
-            if source is None:
-                source = self._read_full_pixels()
-            else:
-                source = np.asarray(source)
-            if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] not in (3, 4):
-                raise TypeError("the source must be an H by W by 3 or 4 uint16 image")
-            if source.shape[2] == 4:
-                self._full_infrared = source[..., 3]
-                self.infrared_available = True
-            self._full_source = self._prepared_rgb(source[..., :3])
-            self.full_source_shape = tuple(self._full_source.shape)
             targets = {
                 "draft": draft_size,
                 "display": display_size,
                 "editor": editor_size,
             }
-            self.sources = build_pyramid(
-                self._full_source,
-                targets,
+            eager = targets if preview_qualities is None else {
+                name: targets[name] for name in preview_qualities
+            }
+            if source is None and not eager:
+                # Nothing to build now: map the scan only for its size.
+                pixels = self._read_full_pixels()
+                if pixels.shape[2] == 4:
+                    self.infrared_available = True
+                self.full_source_shape = (*pixels.shape[:2], 3)
+            else:
+                if source is None:
+                    source = self._read_full_pixels()
+                else:
+                    source = np.asarray(source)
+                if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] not in (3, 4):
+                    raise TypeError("the source must be an H by W by 3 or 4 uint16 image")
+                if source.shape[2] == 4:
+                    self._full_infrared = source[..., 3]
+                    self.infrared_available = True
+                self._full_source = self._prepared_rgb(source[..., :3])
+                self.full_source_shape = tuple(self._full_source.shape)
+            self.sources = _PreviewSources(
+                build_pyramid(self._full_source, eager) if eager else {},
+                {name: target for name, target in targets.items() if name not in eager},
+                lambda target: build_pyramid(self.full_source, {"level": target})["level"],
             )
-            if self._full_infrared is not None:
+            if preview_qualities is None and self._full_infrared is not None:
                 self.infrared_sources = _infrared_pyramid(self._full_infrared, targets)
         self.frame_context = frame_context or NikonFrameContext.from_capture(self.bundle)
         self.precalibration_builder = PrecalibrationBuilder(self.frame_context)

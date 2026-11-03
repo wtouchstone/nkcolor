@@ -1,11 +1,12 @@
-//! C entry points for the roll analysis and the per-frame banding measurement
-//! (2026-11-03). `nkcolor.native_core` checks every array before it calls
+//! C entry points for the roll analysis, the per-frame banding measurement
+//! and the per-pixel steps before Nikon's tables (2026-11-03). `nkcolor.native_core` checks every array before it calls
 //! these; the checks here only guard against a null pointer or a size that
 //! cannot be right.
 
 use std::slice;
 
 use crate::banding;
+use crate::precalibration::{self, Correction, Pixels};
 use crate::roll;
 
 const INVALID_POINTER: i32 = 1;
@@ -246,4 +247,185 @@ pub unsafe extern "C" fn nkcolor_roll_grey_scale(
             0
         }
     }
+}
+
+/// Put a scan at Nikon Scan's exposures: each channel times its factor.
+///
+/// # Safety
+///
+/// `pixels` addresses `height` rows of `row_stride` samples with red, green
+/// and blue first in each pixel of `pixel_stride` samples; `factors` holds 3
+/// values; `output` addresses height * width * 3 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_scale_exposures_rgb16(
+    pixels: *const u16,
+    height: usize,
+    width: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    factors: *const f64,
+    output: *mut u16,
+) -> i32 {
+    if pixels.is_null() || factors.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    if height == 0 || width == 0 || pixel_stride < 3 {
+        return INVALID_ARGUMENT;
+    }
+    let factors = unsafe { slice::from_raw_parts(factors, 3) };
+    let output = unsafe { slice::from_raw_parts_mut(output, height * width * 3) };
+    let source = Pixels { data: pixels, width, row_stride, pixel_stride };
+    precalibration::scale_exposures(source, [factors[0], factors[1], factors[2]], output);
+    0
+}
+
+/// The pre-calibration controls from their C arrays. `bounds` may be null;
+/// `curve_counts` holds each channel's point count, 0 for no curve.
+unsafe fn correction(
+    bits: u32,
+    reference: *const f32,
+    span: *const f32,
+    bounds: *const f32,
+    matrix: *const f32,
+    curve_points: *const f32,
+    curve_counts: *const usize,
+) -> Option<Correction> {
+    if reference.is_null() || span.is_null() || matrix.is_null() || curve_counts.is_null() || !(1..=16).contains(&bits) {
+        return None;
+    }
+    let reference = unsafe { slice::from_raw_parts(reference, 3) };
+    let span = unsafe { slice::from_raw_parts(span, 3) };
+    let matrix = unsafe { slice::from_raw_parts(matrix, 9) };
+    let counts = unsafe { slice::from_raw_parts(curve_counts, 3) };
+    let bounds = if bounds.is_null() {
+        None
+    } else {
+        let b = unsafe { slice::from_raw_parts(bounds, 6) };
+        Some([[b[0], b[1]], [b[2], b[3]], [b[4], b[5]]])
+    };
+    let mut start = 0usize;
+    let mut curves: [Option<Vec<[f32; 2]>>; 3] = [None, None, None];
+    for channel in 0..3 {
+        let count = counts[channel];
+        if count == 0 {
+            continue;
+        }
+        if count < 2 || curve_points.is_null() {
+            return None;
+        }
+        let values = unsafe { slice::from_raw_parts(curve_points.add(start * 2), count * 2) };
+        curves[channel] = Some(values.chunks_exact(2).map(|p| [p[0], p[1]]).collect());
+        start += count;
+    }
+    Some(Correction::new(
+        bits,
+        [reference[0], reference[1], reference[2]],
+        [span[0], span[1], span[2]],
+        bounds,
+        [
+            [matrix[0], matrix[1], matrix[2]],
+            [matrix[3], matrix[4], matrix[5]],
+            [matrix[6], matrix[7], matrix[8]],
+        ],
+        curves,
+    ))
+}
+
+/// `correct_linear` over contiguous float32 RGB values.
+///
+/// # Safety
+///
+/// `values` and `output` address pixels * 3 values; see `correction` for the
+/// controls (reference, span: 3; bounds: 6 or null; matrix: 9).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_correct_linear_f32(
+    values: *const f32,
+    output: *mut f32,
+    pixels: usize,
+    bits: u32,
+    reference: *const f32,
+    span: *const f32,
+    bounds: *const f32,
+    matrix: *const f32,
+    curve_points: *const f32,
+    curve_counts: *const usize,
+) -> i32 {
+    if values.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts) }) else {
+        return INVALID_ARGUMENT;
+    };
+    let values = unsafe { slice::from_raw_parts(values, pixels * 3) };
+    let output = unsafe { slice::from_raw_parts_mut(output, pixels * 3) };
+    precalibration::correct_linear(&correction, values, output);
+    0
+}
+
+/// `corrected_codes` with pre-calibration controls, contiguous RGB codes.
+///
+/// # Safety
+///
+/// `source` and `output` address pixels * 3 values; `exposure_ratio` holds 3.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_corrected_codes_rgb16(
+    source: *const u16,
+    output: *mut u16,
+    pixels: usize,
+    source_scale: f32,
+    exposure_ratio: *const f32,
+    native_max: u32,
+    bits: u32,
+    reference: *const f32,
+    span: *const f32,
+    bounds: *const f32,
+    matrix: *const f32,
+    curve_points: *const f32,
+    curve_counts: *const usize,
+) -> i32 {
+    if source.is_null() || output.is_null() || exposure_ratio.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts) }) else {
+        return INVALID_ARGUMENT;
+    };
+    let ratio = unsafe { slice::from_raw_parts(exposure_ratio, 3) };
+    let source = unsafe { slice::from_raw_parts(source, pixels * 3) };
+    let output = unsafe { slice::from_raw_parts_mut(output, pixels * 3) };
+    precalibration::corrected_codes(&correction, source, output, source_scale, [ratio[0], ratio[1], ratio[2]], native_max);
+    0
+}
+
+/// The 0.1 and 99.9 density percentiles of a meter image (see
+/// `precalibration::meter_percentiles`).
+///
+/// # Safety
+///
+/// `linear` addresses height * width * 3 values; `rect` holds row0, column0,
+/// row1, column1 (inclusive); `low` and `high` address 3 values each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_meter_percentiles_f32(
+    linear: *const f32,
+    height: usize,
+    width: usize,
+    rect: *const usize,
+    float64: u8,
+    low: *mut f64,
+    high: *mut f64,
+) -> i32 {
+    if linear.is_null() || rect.is_null() || low.is_null() || high.is_null() {
+        return INVALID_POINTER;
+    }
+    let r = unsafe { slice::from_raw_parts(rect, 4) };
+    if r[0] > r[2] || r[1] > r[3] || r[2] >= height || r[3] >= width {
+        return INVALID_ARGUMENT;
+    }
+    let linear = unsafe { slice::from_raw_parts(linear, height * width * 3) };
+    let (found_low, found_high) =
+        precalibration::meter_percentiles(linear, width, [r[0], r[1], r[2], r[3]], float64 != 0);
+    unsafe {
+        slice::from_raw_parts_mut(low, 3).copy_from_slice(&found_low);
+        slice::from_raw_parts_mut(high, 3).copy_from_slice(&found_high);
+    }
+    0
 }

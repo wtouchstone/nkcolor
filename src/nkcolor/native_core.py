@@ -185,6 +185,30 @@ class NativeCore:
         self.analysis = getattr(self.library, "nkcolor_roll_grey_scale", None) is not None
         if self.analysis:
             self._bind_analysis()
+        # Exposure scale and pre-calibration pixel steps (2026-11-03).
+        self.precalibration = getattr(self.library, "nkcolor_corrected_codes_rgb16", None) is not None
+        if self.precalibration:
+            self._bind_precalibration()
+
+    def _bind_precalibration(self) -> None:
+        size = ctypes.c_size_t
+        correction = (ctypes.c_uint32, _F32_POINTER, _F32_POINTER, _F32_POINTER, _F32_POINTER,
+                      _F32_POINTER, _USIZE_POINTER)
+        signatures = {
+            "nkcolor_scale_exposures_rgb16": (
+                _U16_POINTER, size, size, size, size, _F64_POINTER, _U16_POINTER),
+            "nkcolor_correct_linear_f32": (_F32_POINTER, _F32_POINTER, size) + correction,
+            "nkcolor_corrected_codes_rgb16": (
+                _U16_POINTER, _U16_POINTER, size, ctypes.c_float, _F32_POINTER,
+                ctypes.c_uint32) + correction,
+            "nkcolor_meter_percentiles_f32": (
+                _F32_POINTER, size, size, _USIZE_POINTER, ctypes.c_uint8, _F64_POINTER,
+                _F64_POINTER),
+        }
+        for name, argtypes in signatures.items():
+            function = getattr(self.library, name)
+            function.argtypes = argtypes
+            function.restype = ctypes.c_int
 
     def _bind_analysis(self) -> None:
         size, u8 = ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8)
@@ -371,6 +395,100 @@ class NativeCore:
         if status:
             raise RuntimeError(f"native grey scale failed with status {status}")
         return points[:, : found.value], int(used.value)
+
+    def scale_exposures(self, rgb: np.ndarray, factors) -> np.ndarray:
+        """``capture.to_nikon_exposures`` for an H by W by 3 (or a 3-channel
+        view of 4) uint16 scan."""
+        view, row_stride, pixel_stride = self._scan_view(rgb)
+        scale = np.ascontiguousarray(factors, dtype=np.float64).reshape(3)
+        output = np.empty(view.shape[:2] + (3,), dtype=np.uint16)
+        status = self.library.nkcolor_scale_exposures_rgb16(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            scale.ctypes.data_as(_F64_POINTER), self._u16_pointer(output),
+        )
+        if status:
+            raise RuntimeError(f"native exposure scale failed with status {status}")
+        return output
+
+    @staticmethod
+    def correction_arguments(settings, reference, span, bits: int):
+        """The C arguments of the pre-calibration controls, or None when an
+        input is not in the float32 the Python reference computes in."""
+        from nkcolor.image import is_identity_curve, normalize_curve
+
+        arrays = [np.asarray(reference), np.asarray(span), np.asarray(settings.matrix)]
+        if settings.density_bounds is not None:
+            arrays.append(np.asarray(settings.density_bounds))
+        if any(array.dtype != np.float32 for array in arrays):
+            return None
+        points, counts = [], []
+        for curve in settings.curves:
+            if is_identity_curve(curve):
+                counts.append(0)
+                continue
+            normalized = normalize_curve(curve)
+            points.extend(normalized)
+            counts.append(len(normalized))
+        keep = [
+            np.ascontiguousarray(np.asarray(reference).reshape(3)),
+            np.ascontiguousarray(np.asarray(span).reshape(3)),
+            None if settings.density_bounds is None
+            else np.ascontiguousarray(np.asarray(settings.density_bounds).reshape(6)),
+            np.ascontiguousarray(np.asarray(settings.matrix).reshape(9)),
+            np.ascontiguousarray(np.asarray(points, dtype=np.float32).reshape(-1)),
+            np.asarray(counts, dtype=np.uintp),
+        ]
+        pointer = lambda array: None if array is None else array.ctypes.data_as(_F32_POINTER)
+        arguments = (
+            ctypes.c_uint32(int(bits)), pointer(keep[0]), pointer(keep[1]), pointer(keep[2]),
+            pointer(keep[3]), pointer(keep[4]), keep[5].ctypes.data_as(_USIZE_POINTER),
+        )
+        return arguments, keep
+
+    def correct_linear(self, linear: np.ndarray, correction) -> np.ndarray:
+        arguments, _keep = correction
+        values = np.ascontiguousarray(linear, dtype=np.float32)
+        output = np.empty_like(values)
+        status = self.library.nkcolor_correct_linear_f32(
+            values.ctypes.data_as(_F32_POINTER), output.ctypes.data_as(_F32_POINTER),
+            values.size // 3, *arguments,
+        )
+        if status:
+            raise RuntimeError(f"native pre-calibration failed with status {status}")
+        return output
+
+    # NumPy 2 keeps a float32 percentile in float32; NumPy 1 returned float64.
+    _PERCENTILE_DTYPE = np.percentile(np.zeros(2, dtype=np.float32), 50).dtype
+
+    def meter_percentiles(self, linear: np.ndarray, rect):
+        """The 0.1 and 99.9 density percentiles per channel inside ``rect``,
+        as ``np.percentile`` returns them in this NumPy."""
+        values = np.ascontiguousarray(linear, dtype=np.float32)
+        bounds = np.array([int(value) for value in rect], dtype=np.uintp)
+        low, high = np.zeros(3), np.zeros(3)
+        status = self.library.nkcolor_meter_percentiles_f32(
+            values.ctypes.data_as(_F32_POINTER), values.shape[0], values.shape[1],
+            bounds.ctypes.data_as(_USIZE_POINTER), int(self._PERCENTILE_DTYPE == np.float64),
+            low.ctypes.data_as(_F64_POINTER), high.ctypes.data_as(_F64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native meter percentiles failed with status {status}")
+        return low.astype(self._PERCENTILE_DTYPE), high.astype(self._PERCENTILE_DTYPE)
+
+    def corrected_codes(self, source: np.ndarray, correction, source_scale, exposure_ratio,
+                        native_max: int) -> np.ndarray:
+        arguments, _keep = correction
+        codes = np.ascontiguousarray(source, dtype=np.uint16)
+        ratio = np.ascontiguousarray(exposure_ratio, dtype=np.float32).reshape(3)
+        output = np.empty_like(codes)
+        status = self.library.nkcolor_corrected_codes_rgb16(
+            self._u16_pointer(codes), self._u16_pointer(output), codes.size // 3,
+            ctypes.c_float(float(source_scale)), ratio.ctypes.data_as(_F32_POINTER),
+            ctypes.c_uint32(int(native_max)), *arguments,
+        )
+        if status:
+            raise RuntimeError(f"native corrected codes failed with status {status}")
+        return output
 
     def gpu_available(self) -> bool:
         return bool(self.library.nkcolor_gpu_available())

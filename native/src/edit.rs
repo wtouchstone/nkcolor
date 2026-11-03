@@ -26,7 +26,7 @@ fn round_ratio_ties_even(sum: u64, count: u64) -> u16 {
     rounded as u16
 }
 
-fn curve_slopes(points: &[[f32; 2]]) -> Vec<f32> {
+pub(crate) fn curve_slopes(points: &[[f32; 2]]) -> Vec<f32> {
     if points.len() == 2 {
         let slope = (points[1][1] - points[0][1]) / (points[1][0] - points[0][0]);
         return vec![slope, slope];
@@ -77,7 +77,7 @@ fn curve_slopes(points: &[[f32; 2]]) -> Vec<f32> {
 }
 
 #[inline]
-fn evaluate_curve(value: f32, points: &[[f32; 2]], slopes: &[f32]) -> f32 {
+pub(crate) fn evaluate_curve(value: f32, points: &[[f32; 2]], slopes: &[f32]) -> f32 {
     if value <= points[0][0] {
         return points[0][1];
     }

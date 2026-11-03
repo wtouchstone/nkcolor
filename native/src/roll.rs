@@ -858,28 +858,31 @@ pub fn grey_scale(frames: &[&[f64]], weights: &[&[f64]]) -> Result<GreyPoints, G
             Some(index - 1)
         }
     };
+    // Each frame's histogram is summed on its own, then added to the roll's,
+    // as the reference does; only the cells a frame touches are visited
+    // (adding a frame's empty cell adds 0).
+    let mut frame = vec![0.0f64; GROUPS * plane];
+    let mut cells_used: Vec<usize> = Vec::new();
     for (d, w) in &kept {
         let w_total = npy::sum(w);
-        let mut frame = vec![0.0f64; GROUPS * plane];
-        let mut touched = [false; GROUPS];
         for (row, weight) in d.chunks_exact(3).zip(w.iter()) {
             let g = row[1];
             if !(g >= low && g <= high) {
                 continue;
             }
             let group = (npy::search_right(&edges, g) as isize - 1).clamp(0, GROUPS as isize - 1) as usize;
-            touched[group] = true;
             let (Some(a), Some(b)) = (bin(row[0] - row[1]), bin(row[2] - row[1])) else {
                 continue;
             };
-            frame[group * plane + a * cells + b] += weight / w_total;
-        }
-        for group in 0..GROUPS {
-            if touched[group] {
-                for index in group * plane..(group + 1) * plane {
-                    histograms[index] += frame[index];
-                }
+            let index = group * plane + a * cells + b;
+            if frame[index] == 0.0 {
+                cells_used.push(index);
             }
+            frame[index] += weight / w_total;
+        }
+        for index in cells_used.drain(..) {
+            histograms[index] += frame[index];
+            frame[index] = 0.0;
         }
     }
     let total = {

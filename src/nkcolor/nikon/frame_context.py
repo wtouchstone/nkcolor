@@ -54,7 +54,21 @@ def builder_capture_pixels(
     raise ValueError("Nikon builder capture has an unexpected pixel size")
 
 
+def _native_percentiles(linear: np.ndarray, rect):
+    """The Rust core's 0.1 and 99.9 percentiles (2026-11-03), or None."""
+    from nkcolor.nikon.precalibration import native_precalibration
+
+    native = native_precalibration()
+    values = np.asarray(linear)
+    if native is None or values.dtype != np.float32 or values.ndim != 3 or values.shape[2] != 3:
+        return None
+    return native.meter_percentiles(values, rect)
+
+
 def density_reference(linear: np.ndarray, rect) -> np.ndarray:
+    found = _native_percentiles(linear, rect)
+    if found is not None:
+        return found[0].astype(np.float32)
     row0, column0, row1, column1 = (int(value) for value in rect)
     selected = linear[row0 : row1 + 1, column0 : column1 + 1]
     density = -np.log10(np.clip(selected, 1.0 / FS16, 1.0))
@@ -62,6 +76,10 @@ def density_reference(linear: np.ndarray, rect) -> np.ndarray:
 
 
 def density_span(linear: np.ndarray, rect, reference: np.ndarray) -> np.ndarray:
+    found = _native_percentiles(linear, rect)
+    if found is not None:
+        dense = found[1]
+        return np.maximum(dense - reference, 1e-6).astype(np.float32)
     row0, column0, row1, column1 = (int(value) for value in rect)
     selected = linear[row0 : row1 + 1, column0 : column1 + 1]
     density = -np.log10(np.clip(selected, 1.0 / FS16, 1.0))

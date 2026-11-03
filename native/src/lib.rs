@@ -9,6 +9,7 @@ mod emulation;
 mod gpu;
 mod npy;
 mod parallel;
+mod precalibration;
 mod roll;
 
 #[unsafe(no_mangle)]

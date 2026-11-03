@@ -543,3 +543,22 @@ def test_inversion_balance_reads_the_editor_scale_as_builder_shifts():
         EditSettings.from_mapping({"inversion_balance": {"nikon": False, "red": 1.5}})
     with pytest.raises(ValueError, match="must be an object"):
         EditSettings.from_mapping({"inversion_balance": [0.1, 0.2]})
+
+
+def test_preview_sizes_not_asked_for_are_built_when_first_read():
+    """Roll analysis opens frames with no preview built (2026-11-03). A size
+    built on first read is the same as one built at open, and ``in`` still
+    answers for it."""
+    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    eager = NikonEditSession(capture)
+    lazy = NikonEditSession(capture, preview_qualities=())
+    assert lazy._full_source is None and dict.__len__(lazy.sources) == 0
+    assert all(quality in lazy.sources for quality in ("draft", "display", "editor"))
+    assert "full" not in lazy.sources
+    assert lazy.full_source_shape == eager.full_source_shape
+    for quality in ("display", "draft", "editor"):
+        assert np.array_equal(lazy.sources[quality], eager.sources[quality])
+    settings = EditSettings.from_mapping({"cms": False})
+    assert np.array_equal(lazy.render(settings, "display")[0], eager.render(settings, "display")[0])
+    partial = NikonEditSession(capture, preview_qualities=("display",))
+    assert dict.__contains__(partial.sources, "display") and not dict.__contains__(partial.sources, "editor")

@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from nkcolor.image import Curve, evaluate_curve_exact, is_identity_curve
+from nkcolor.native_core import get_native_core
 
 from . import builder
 from .assets import DEFAULT_ASSET_CACHE, NikonAssetCache, NikonAssets
@@ -115,6 +116,17 @@ def mix_density_channels(relative: np.ndarray, matrix: np.ndarray) -> np.ndarray
     return mixed
 
 
+# The Rust core runs `correct_linear` with this mixing (2026-11-03); a mixer
+# with the same arithmetic says so with this mark.
+mix_density_channels.same_as_mix_density_channels = True
+
+
+def native_precalibration():
+    """The native core when it runs the pre-calibration pixel steps."""
+    native = get_native_core()
+    return native if native is not None and native.precalibration else None
+
+
 def correct_linear(
     linear: np.ndarray,
     settings: PrecalibrationSettings,
@@ -126,6 +138,16 @@ def correct_linear(
     """Apply only the explicit density curve and crosstalk controls."""
     if settings.is_identity:
         return linear
+    native = native_precalibration()
+    if (
+        native is not None
+        and getattr(mixer, "same_as_mix_density_channels", False)
+        and np.asarray(linear).dtype == np.float32
+        and np.asarray(linear).ndim >= 1 and np.asarray(linear).shape[-1] == 3
+    ):
+        correction = native.correction_arguments(settings, reference, span, bits)
+        if correction is not None:
+            return native.correct_linear(linear, correction)
     floor = np.float32(1.0 / ((1 << bits) - 1))
     density = -np.log10(np.clip(linear.astype(np.float32, copy=False), floor, 1.0))
     if settings.density_bounds is None:

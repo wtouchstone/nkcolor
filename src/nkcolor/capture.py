@@ -15,6 +15,8 @@ from typing import Dict, List, Mapping, Optional, TYPE_CHECKING
 import numpy as np
 import tifffile
 
+from .native_core import get_native_core
+
 if TYPE_CHECKING:
     from .member_cache import PackedTiffMemberCache
     from .packed_reader import PackedTiffReader
@@ -149,6 +151,10 @@ def to_nikon_exposures(rgb: np.ndarray, manifest: Mapping[str, object]) -> np.nd
     source = np.asarray(rgb)
     if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] != 3:
         raise TypeError("the scan must be an H by W by 3 uint16 image")
+    native = get_native_core()
+    if native is not None and native.precalibration:
+        # The Rust core runs the same float64 scale (2026-11-03).
+        return native.scale_exposures(source, scale.astype(np.float64))
     factors = scale.astype(np.float64).reshape(1, 1, 3)
     output = np.empty(source.shape, dtype=np.uint16)
     # Work in row blocks so a full scan does not need a float copy.
