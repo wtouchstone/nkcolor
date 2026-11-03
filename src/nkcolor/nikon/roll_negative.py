@@ -341,8 +341,8 @@ class RollConversion:
 
     ``grey_line`` is the roll's test chart grey path (``grey_line``); None
     when it is off. ``roll_balance`` gives every frame the roll's film base as
-    its black point and turns off Nikon's per-frame colour balance; it needs
-    the grey line.
+    its black point; it needs the grey line. Nikon's per-frame colour balance
+    still runs (user direction, 2026-11-02).
     """
 
     base: np.ndarray                                  # (3,) normalized; NaN = none

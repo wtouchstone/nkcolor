@@ -585,7 +585,12 @@ class NikonEditSession:
             captured_tables=None,
             captured_final_exposures=None,
             roll_black=roll_black,
-            frame_balance=roll_black is None,
+            # Nikon's per-frame colour balance runs with the test chart
+            # correction too. The chart makes a sunlit grey neutral on the
+            # negative; past that, Nikon takes over, and the Edit toggle can
+            # turn it off (user direction, 2026-11-02). It was off with the
+            # correction from 2026-10-30.
+            frame_balance=True,
         )
         variant = LightVariant(
             context=converted,

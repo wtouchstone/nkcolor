@@ -142,18 +142,21 @@ def test_a_toe_that_does_not_rise_is_left_out():
 
 
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
-def test_roll_balance_gives_every_channel_the_same_black_and_no_frame_balance():
+def test_roll_balance_gives_every_channel_the_same_black_and_keeps_frame_balance():
+    """User direction, 2026-11-02: the chart neutralizes a sunlit grey on the
+    negative; Nikon's per-frame colour balance still runs after it."""
     base = np.array([5.3, 5.7, 5.6])
     path = grey_line.fit_path(_cross_processed(), toe=_population())
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
         base=base, factors=None, grey_line=path, roll_balance=True))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
     context = session.light_variant("tungsten").context
-    assert context.roll_black is not None and context.frame_balance is False
+    assert context.roll_black is not None and context.frame_balance is True
     parameters = session.precalibration_model(settings).parameters
     master = session.precalibration_builder.assets.master
-    # No per-frame shift, and one stretch for all three channels
-    assert np.allclose(parameters.control_y, np.vstack([master] * 3))
+    # Nikon's per-frame shift moves red and blue; green keeps Nikon's curve
+    assert np.allclose(parameters.control_y[1], master)
+    assert not np.allclose(parameters.control_y, np.vstack([master] * 3))
     # Each channel's black point is the roll's film base, not the frame's thinnest pixel
     from nkcolor.nikon.builder import interpolate_characteristic
     for c in range(3):
