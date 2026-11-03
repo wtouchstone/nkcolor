@@ -8,8 +8,9 @@ that model show up too. It changes nothing. It only reports.
 The scans are registered the same way calibration registers them. Each line of
 the overlap then gives one mean natural-log ratio of the multi-line scan over
 Super Fine for each color. The ratio is measured for the raw multi-line scan,
-for the scan with a saved correction, and for the scan with a fresh fit from
-this pair. Each line profile is split by period into three bands:
+for the scan with a saved correction, for the scan with the per-frame
+correction (:mod:`nkcolor.banding_frame`, given by the caller), and for the
+scan with a fresh fit from this pair. Each line profile is split by period into three bands:
 
 * short: periods up to ``SHORT_PERIOD`` lines (the repeat that calibration fits),
 * medium: up to ``4 * SHORT_PERIOD`` lines,
@@ -62,11 +63,15 @@ _GRID = (225, 224, 220)
 _SERIES = {
     "multi_line": (42, 120, 214),
     "saved_corrected": (235, 104, 52),
+    # The web UI no longer has a saved correction (2026-11-03), so the
+    # per-frame correction takes its colour.
+    "frame_corrected": (235, 104, 52),
     "fresh_corrected": (27, 175, 122),
 }
 _LABELS = {
     "multi_line": "multi-line / Super Fine",
     "saved_corrected": "saved correction / Super Fine",
+    "frame_corrected": "per-frame correction / Super Fine",
     "fresh_corrected": "fresh fit / Super Fine",
 }
 
@@ -324,13 +329,15 @@ def analyze_banding_pair(
     saved: Optional[BandingCalibration] = None,
     *,
     corrected: Optional[np.ndarray] = None,
+    frame_corrected: Optional[np.ndarray] = None,
     geometry: Optional[CcdGeometry] = None,
 ) -> Tuple[dict, Dict[str, np.ndarray]]:
     """Measure the banding of a matched pair at every scale.
 
     ``saved`` is the calibration in use, if one exists. ``corrected`` is the
     multi-line scan with ``saved`` applied; it is computed when it is not
-    given. ``geometry`` is nkscan's CCD record of the multi-line scan. Without
+    given. ``frame_corrected`` is the multi-line scan with the per-frame
+    correction, if the caller made one. ``geometry`` is nkscan's CCD record of the multi-line scan. Without
     it there is no fresh fit, and ``saved`` counts only through ``corrected``. The function returns a JSON-compatible analysis and plot images.
     Each plot is an RGB ``uint8`` array.
     """
@@ -343,6 +350,10 @@ def analyze_banding_pair(
         corrected.shape != multi_line.shape or corrected.dtype != multi_line.dtype
     ):
         raise ValueError("the corrected scan must match the multi-line scan")
+    if frame_corrected is not None and (
+        frame_corrected.shape != multi_line.shape or frame_corrected.dtype != multi_line.dtype
+    ):
+        raise ValueError("the per-frame corrected scan must match the multi-line scan")
 
     shift = _banding._registration(multi_line, super_fine)
     rows_m, cols_m, rows_s, cols_s = _banding._overlap(multi_line, super_fine, shift)
@@ -367,6 +378,8 @@ def analyze_banding_pair(
         images["saved_corrected"] = corrected
     else:
         saved = None
+    if frame_corrected is not None:
+        images["frame_corrected"] = frame_corrected
     if fresh is not None:
         images["fresh_corrected"] = apply_banding_correction(multi_line, fresh, geometry)
 
@@ -792,6 +805,7 @@ def _ratio_map(maps, analysis) -> np.ndarray:
     short = {
         "multi_line": "multi-line",
         "saved_corrected": "saved correction",
+        "frame_corrected": "per-frame correction",
         "fresh_corrected": "fresh fit",
     }
     panels = []

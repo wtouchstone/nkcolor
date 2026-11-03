@@ -1,11 +1,15 @@
 use std::slice;
 use std::sync::OnceLock;
 
+mod analysis;
+mod banding;
 mod builder;
 mod edit;
 mod emulation;
 mod gpu;
+mod npy;
 mod parallel;
+mod roll;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_cpu_threads() -> u32 {

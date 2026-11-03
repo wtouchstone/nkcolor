@@ -20,6 +20,11 @@ each scan holds its own pattern:
 - Correction: subtract the value at each pixel's picture level, blended
   linearly between levels and quarters.
 
+The Rust core (``native/src/banding.rs``) runs the same steps in the same
+precision when the native library is present; this module is the reference
+and the fallback. Level positions are computed in float64 on purpose: NumPy 2
+does that for a float32 picture less a float64 edge, NumPy 1 did not.
+
 Scored against Super Fine without using it (2026-11-02, three frames), this
 matched or beat a Super Fine calibration fitted on the same scan, and it
 works on a scan already corrected with an older calibration. The pattern
@@ -33,6 +38,8 @@ from dataclasses import dataclass
 from typing import Dict, Optional
 
 import numpy as np
+
+from .native_core import get_native_core
 
 FORMAT = "nkcolor-banding-frame-v1"
 PERIOD = 36
@@ -120,7 +127,12 @@ def _picture(values: np.ndarray) -> np.ndarray:
 
 
 def _level(picture: np.ndarray) -> np.ndarray:
-    return np.floor((picture - EDGES[0]) / (EDGES[1] - EDGES[0])).astype(np.int64)
+    return np.floor((picture.astype(np.float64) - EDGES[0]) / (EDGES[1] - EDGES[0])).astype(np.int64)
+
+
+def _native():
+    native = get_native_core()
+    return native if native is not None and native.analysis else None
 
 
 def _grouped_median(keys: np.ndarray, values: np.ndarray, count: int):
@@ -147,6 +159,15 @@ def measure(image: np.ndarray, bands: int = BANDS) -> FrameBanding:
     height, width = image.shape[:2]
     if width <= 2 * PERIOD:
         raise ValueError("the scan is too narrow for a banding measurement")
+    native = _native()
+    if native is not None and image.dtype == np.uint16:
+        table, counts = native.banding_measure(image, bands, LEVELS, PERIOD)
+        return FrameBanding(table, counts, (int(height), int(width)))
+    return _measure_python(image, bands)
+
+
+def _measure_python(image: np.ndarray, bands: int) -> FrameBanding:
+    height, width = image.shape[:2]
     rows = np.arange(0, height, ROW_STEP)
     line = (np.arange(width) % PERIOD)[None, :]
     band = np.minimum(rows * bands // height, bands - 1)[:, None]
@@ -207,6 +228,9 @@ def apply(image: np.ndarray, banding: FrameBanding, out: Optional[np.ndarray] = 
         out = np.array(image, copy=True)
     elif out is not image:
         out[...] = image
+    native = _native()
+    if native is not None:
+        return native.banding_apply(image, banding.table, out)
     bands = banding.table.shape[1]
     line = np.arange(width) % PERIOD
     for first in range(0, height, STRIP):
@@ -216,7 +240,9 @@ def apply(image: np.ndarray, banding: FrameBanding, out: Optional[np.ndarray] = 
             raw = np.asarray(image[rows, :, c])
             values = np.log(np.maximum(raw, 1)).astype(np.float32)
             picture = _picture(values)
-            l0, l1, lw = _weights((picture - EDGES[0]) / (EDGES[1] - EDGES[0]) - 0.5, LEVELS)
+            l0, l1, lw = _weights(
+                (picture.astype(np.float64) - EDGES[0]) / (EDGES[1] - EDGES[0]) - 0.5, LEVELS
+            )
             table = banding.table[c].astype(np.float32)  # band, line, level
             offset = np.zeros(values.shape, np.float32)
             for b_index, b_weight in ((b0, 1 - bw), (b1, bw)):

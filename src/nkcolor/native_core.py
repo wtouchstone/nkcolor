@@ -180,6 +180,35 @@ class NativeCore:
             ctypes.c_size_t,
         )
         self.library.nkcolor_gpu_rgb16_to_rgb8.restype = ctypes.c_int
+        # Roll analysis and per-frame banding (2026-11-03). An older library
+        # without them still loads; callers then use the Python reference.
+        self.analysis = getattr(self.library, "nkcolor_roll_grey_scale", None) is not None
+        if self.analysis:
+            self._bind_analysis()
+
+    def _bind_analysis(self) -> None:
+        size, u8 = ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8)
+        i64 = ctypes.POINTER(ctypes.c_int64)
+        signatures = {
+            "nkcolor_banding_measure": (
+                _U16_POINTER, size, size, size, size, size, _F64_POINTER, i64),
+            "nkcolor_banding_apply": (
+                _U16_POINTER, size, size, size, size, _U16_POINTER, size, size, size,
+                _F64_POINTER),
+            "nkcolor_roll_chart_image": (_U16_POINTER, size, size, size, _U16_POINTER),
+            "nkcolor_roll_chart_detect": (_U16_POINTER, size, size, _F64_POINTER),
+            "nkcolor_roll_light": (
+                _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER, u8, _F64_POINTER),
+            "nkcolor_roll_neutral_weights": (_U16_POINTER, size, _F64_POINTER),
+            "nkcolor_roll_grey_scale": (
+                _F64_POINTER, _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER,
+                _USIZE_POINTER, _USIZE_POINTER),
+        }
+        for name, argtypes in signatures.items():
+            function = getattr(self.library, name)
+            function.argtypes = argtypes
+            function.restype = ctypes.c_int
+        self.library.nkcolor_roll_chart_values.restype = ctypes.c_size_t
 
     @staticmethod
     def _u16_pointer(value: np.ndarray):
@@ -216,6 +245,132 @@ class NativeCore:
         if status:
             raise RuntimeError(f"native RGB lookup failed with status {status}")
         return output
+
+    @staticmethod
+    def _scan_view(image: np.ndarray):
+        """A uint16 H by W by C (C >= 3) array whose samples the library can
+        step through, and its row and pixel strides in samples."""
+        view = np.asarray(image)
+        if view.dtype != np.uint16 or view.ndim != 3 or view.shape[2] < 3:
+            raise TypeError("the scan must be an H by W by 3 or 4 uint16 image")
+        strides = view.strides
+        if strides[2] != 2 or strides[0] <= 0 or strides[1] <= 0 or strides[0] % 2 or strides[1] % 2:
+            view = np.ascontiguousarray(view)
+            strides = view.strides
+        return view, strides[0] // 2, strides[1] // 2
+
+    @staticmethod
+    def _rows(frames, width: int):
+        """Frames of rows as one contiguous float64 buffer and the row counts."""
+        arrays = [np.asarray(frame, dtype=np.float64).reshape(-1, width) for frame in frames]
+        counts = np.array([len(array) for array in arrays], dtype=np.uintp)
+        values = np.ascontiguousarray(np.concatenate(arrays) if arrays else np.zeros((0, width)))
+        return values, counts
+
+    def banding_measure(self, image: np.ndarray, bands: int, levels: int, period: int):
+        view, row_stride, pixel_stride = self._scan_view(image)
+        table = np.zeros((3, bands, period, levels), dtype=np.float64)
+        counts = np.zeros((3, bands, levels), dtype=np.int64)
+        status = self.library.nkcolor_banding_measure(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            bands, table.ctypes.data_as(_F64_POINTER),
+            counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        )
+        if status:
+            raise RuntimeError(f"native banding measurement failed with status {status}")
+        return table, counts
+
+    def banding_apply(self, image: np.ndarray, table: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Correct the first three channels of ``image`` into ``out``, which
+        must already hold any other channels."""
+        view, row_stride, pixel_stride = self._scan_view(image)
+        target = np.asarray(out)
+        if (
+            target.dtype != np.uint16 or target.shape[:2] != view.shape[:2] or target.shape[2] < 3
+            or not target.flags.writeable or target.strides[2] != 2
+            or target.strides[0] <= 0 or target.strides[1] <= 0
+        ):
+            raise TypeError("the output must be a writable uint16 image of the same size")
+        lookup = np.ascontiguousarray(table, dtype=np.float64)
+        status = self.library.nkcolor_banding_apply(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            self._u16_pointer(target), target.strides[0] // 2, target.strides[1] // 2,
+            lookup.shape[1], lookup.ctypes.data_as(_F64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native banding correction failed with status {status}")
+        return out
+
+    def roll_chart_image(self, picture: np.ndarray, block: int) -> np.ndarray:
+        source = np.ascontiguousarray(np.asarray(picture)[..., :3], dtype=np.uint16)
+        height, width = source.shape[:2]
+        output = np.empty((height // block, width // block, 3), dtype=np.uint16)
+        status = self.library.nkcolor_roll_chart_image(
+            self._u16_pointer(source), height, width, block, self._u16_pointer(output)
+        )
+        if status:
+            raise RuntimeError(f"native chart image failed with status {status}")
+        return output
+
+    def roll_chart_detect(self, image: np.ndarray) -> np.ndarray:
+        source = np.ascontiguousarray(np.asarray(image)[..., :3], dtype=np.uint16)
+        result = np.zeros(int(self.library.nkcolor_roll_chart_values()), dtype=np.float64)
+        status = self.library.nkcolor_roll_chart_detect(
+            self._u16_pointer(source), source.shape[0], source.shape[1],
+            result.ctypes.data_as(_F64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native chart detection failed with status {status}")
+        return result
+
+    def roll_light(self, densities):
+        values, counts = self._rows(densities, 3)
+        frames = len(counts)
+        shifts = np.zeros((frames, 2), dtype=np.float64)
+        tungsten = np.zeros(frames, dtype=np.uint8)
+        cut = ctypes.c_double(0.0)
+        status = self.library.nkcolor_roll_light(
+            values.ctypes.data_as(_F64_POINTER), counts.ctypes.data_as(_USIZE_POINTER), frames,
+            shifts.ctypes.data_as(_F64_POINTER), tungsten.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(cut),
+        )
+        if status:
+            raise ValueError("every frame needs picture pixels")
+        return shifts, tungsten.astype(bool), float(cut.value)
+
+    def roll_neutral_weights(self, rendered: np.ndarray) -> np.ndarray:
+        rows = np.ascontiguousarray(rendered, dtype=np.uint16).reshape(-1, 3)
+        weights = np.empty(len(rows), dtype=np.float64)
+        status = self.library.nkcolor_roll_neutral_weights(
+            self._u16_pointer(rows), len(rows), weights.ctypes.data_as(_F64_POINTER)
+        )
+        if status:
+            raise RuntimeError(f"native neutral weights failed with status {status}")
+        return weights
+
+    _GREY_ERRORS = {
+        3: "the roll has no picture pixels to analyze",
+        4: "the roll has no usable density range",
+        5: "the roll has too few pixels to find a grey scale",
+    }
+
+    def roll_grey_scale(self, densities, weights):
+        values, counts = self._rows(densities, 3)
+        weight_values, weight_counts = self._rows(weights, 1)
+        if not np.array_equal(counts, weight_counts):
+            raise ValueError("each frame needs one weight per pixel")
+        points = np.zeros((4, 32), dtype=np.float64)
+        found, used = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        status = self.library.nkcolor_roll_grey_scale(
+            values.ctypes.data_as(_F64_POINTER), weight_values.ctypes.data_as(_F64_POINTER),
+            counts.ctypes.data_as(_USIZE_POINTER), len(counts),
+            points.ctypes.data_as(_F64_POINTER), ctypes.byref(found), ctypes.byref(used),
+        )
+        if status in self._GREY_ERRORS:
+            raise ValueError(self._GREY_ERRORS[status])
+        if status:
+            raise RuntimeError(f"native grey scale failed with status {status}")
+        return points[:, : found.value], int(used.value)
 
     def gpu_available(self) -> bool:
         return bool(self.library.nkcolor_gpu_available())

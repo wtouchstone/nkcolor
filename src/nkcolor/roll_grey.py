@@ -29,6 +29,11 @@ curves, and renders again; a few passes settle on the pixels the inversion
 itself renders grey.
 
 Inputs are pixels only. The method has no film type, stock, or metadata.
+
+The Rust core (``native/src/roll.rs``) runs the weights and the search when
+the native library is present (2026-11-03); this module is the reference and
+the fallback. The native search smooths in a fixed order; NumPy hands that sum
+to the platform's BLAS, so the two agree to about 1e-15, not to the last bit.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .native_core import get_native_core
 from .nikon import roll_negative
 
 
@@ -66,6 +72,19 @@ NEUTRAL_SIGMA = 0.2
 RENDER_RANGE = (0.03, 0.97)
 #: Render, weigh, and find the grey scale this many times.
 PASSES = 4
+
+
+def _native():
+    native = get_native_core()
+    return native if native is not None and native.analysis else None
+
+
+def neutral_weights_codes(rendered16: np.ndarray) -> np.ndarray:
+    """``neutral_weights`` of rendered 16-bit rows (``rendered16 / FS16``)."""
+    native = _native()
+    if native is not None:
+        return native.roll_neutral_weights(rendered16)
+    return neutral_weights(np.asarray(rendered16) / FS16)
 
 
 def neutral_weights(rendered: np.ndarray) -> np.ndarray:
@@ -204,6 +223,26 @@ def grey_scale(
     ``weights``, one array per frame and one value per row, says how likely
     each pixel is to be grey. Without it every pixel counts the same.
     """
+    native = _native()
+    if native is not None:
+        frames = [np.asarray(d, dtype=np.float64).reshape(-1, 3) for d in densities]
+        if weights is None:
+            weights = [np.ones(len(d)) for d in frames]
+        pixel_weights = [np.asarray(w, dtype=np.float64).reshape(-1) for w in weights]
+        if [len(w) for w in pixel_weights] != [len(d) for d in frames]:
+            raise ValueError("each frame needs one weight per pixel")
+        points, used = native.roll_grey_scale(frames, pixel_weights)
+        return GreyScale(
+            green=tuple(float(v) for v in points[0]), red=tuple(float(v) for v in points[1]),
+            blue=tuple(float(v) for v in points[2]), share=tuple(float(v) for v in points[3]),
+            frame_count=used,
+            base=tuple(float(v) for v in base),
+            base_frames=tuple(int(v) for v in base_frames),
+        )
+    return _grey_scale_python(densities, weights, base, base_frames)
+
+
+def _grey_scale_python(densities, weights, base, base_frames) -> GreyScale:
     frames = [np.asarray(d, dtype=np.float64).reshape(-1, 3) for d in densities]
     if weights is None:
         weights = [np.ones(len(d)) for d in frames]
@@ -323,6 +362,6 @@ def neutralizing_curves(
 
 
 __all__ = [
-    "CURVE_POINTS", "GreyScale", "PASSES", "grey_scale", "neutral_weights",
+    "CURVE_POINTS", "GreyScale", "PASSES", "grey_scale", "neutral_weights", "neutral_weights_codes",
     "neutralizing_curves", "picture_density", "picture_rows",
 ]

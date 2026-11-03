@@ -32,6 +32,10 @@ Passport and on 39 frames without a chart (2026-10-30). The detector finds a
    also confirms the grey row and its direction.
 
 Inputs are pixels only. The method has no film type, stock, or metadata.
+
+The Rust core (``native/src/roll.rs``) runs the same steps when the native
+library is present (2026-11-03); this module is the reference and the
+fallback.
 """
 
 from __future__ import annotations
@@ -41,6 +45,8 @@ import math
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .native_core import get_native_core
 
 
 #: The longest side of the collected chart image, in pixels.
@@ -124,10 +130,18 @@ def chart_image(picture: np.ndarray) -> np.ndarray:
     width = image.shape[1] // block * block
     if not height or not width:
         raise ValueError("the picture is smaller than one block")
+    native = _native()
+    if native is not None and image.dtype == np.uint16:
+        return native.roll_chart_image(image, block)
     blocks = image[:height, :width].astype(np.float64).reshape(
         height // block, block, width // block, block, 3
     )
     return np.round(blocks.mean(axis=(1, 3))).astype(np.uint16)
+
+
+def _native():
+    native = get_native_core()
+    return native if native is not None and native.analysis else None
 
 
 def chart_block(shape: Sequence[int]) -> int:
@@ -292,12 +306,41 @@ def _not_found(image_size) -> ChartDetection:
     return ChartDetection(found=False, confidence=0.0, box=None, method=METHOD, image_size=image_size)
 
 
+def _from_native(values: np.ndarray, image_size) -> ChartDetection:
+    """A detection from the native core's flat result."""
+    if not values[0]:
+        return _not_found(image_size)
+
+    def patch(index: int) -> ChartPatch:
+        row = values[10 + 5 * index:15 + 5 * index]
+        return ChartPatch(center=(float(row[0]), float(row[1])),
+                          density=(float(row[2]), float(row[3]), float(row[4])))
+
+    return ChartDetection(
+        found=True,
+        confidence=float(values[1]),
+        box=tuple(float(v) for v in values[2:6]),
+        method=METHOD,
+        image_size=image_size,
+        axes=((float(values[6]), float(values[7])), (float(values[8]), float(values[9]))),
+        grey=tuple(patch(index) for index in range(6)),
+        primaries={name: patch(6 + index) for index, name in enumerate(("red", "green", "blue"))},
+    )
+
+
 def detect(image: np.ndarray) -> ChartDetection:
     """Look for a 24-patch color checker in a chart image."""
     image = np.asarray(image)
     if image.ndim != 3 or image.shape[2] < 3:
         raise ValueError("chart detection needs an H by W by 3 image")
     image_size = (int(image.shape[1]), int(image.shape[0]))
+    native = _native()
+    if native is not None and image.dtype == np.uint16:
+        return _from_native(native.roll_chart_detect(image), image_size)
+    return _detect_python(image, image_size)
+
+
+def _detect_python(image: np.ndarray, image_size) -> ChartDetection:
     density = -np.log10(np.maximum(image[..., :3].astype(np.float64) / 65535.0, 1e-4))
     centres, areas = _patch_regions(density)
     if len(centres) < MIN_PATCHES:

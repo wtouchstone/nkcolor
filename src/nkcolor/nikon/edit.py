@@ -966,6 +966,29 @@ class NikonEditSession:
             "enhancement_ms": enhancement_ms,
         }
 
+    def render_pixels(self, pixels: np.ndarray, settings: EditSettings) -> np.ndarray:
+        """Render chosen preview pixels, one RGB row each, through the inversion.
+
+        ``pixels`` are rows of a preview source (``sources``). Each output row
+        is the value that pixel has in a preview render with these settings,
+        so a caller that needs a sample of a render renders only the sample
+        (roll analysis, 2026-11-03). Settings with a stage that reads
+        neighbouring pixels or the whole image (enhancement, dust removal,
+        highlight recovery) are refused, and so is CMS.
+        """
+        if (
+            settings.cms
+            or settings.highlight_recovery
+            or settings.infrared_dust != "off"
+            or settings.enhancement.active_names()
+        ):
+            raise ValueError("these settings do not render pixel by pixel")
+        rows = np.asarray(pixels)
+        if rows.dtype != np.uint16 or rows.ndim != 2 or rows.shape[1] != 3:
+            raise TypeError("the pixels must be N by 3 uint16 rows")
+        output, *_ = self._render_source(rows.reshape(-1, 1, 3), settings)
+        return output.reshape(-1, 3)
+
     def render(
         self,
         settings: EditSettings,

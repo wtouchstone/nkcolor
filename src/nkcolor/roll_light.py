@@ -15,6 +15,10 @@ is tungsten only when the two group means are at least ``MIN_SPLIT`` apart;
 otherwise the roll has one light and every frame is daylight.
 
 Inputs are pixels only. The method has no film type, stock, or metadata.
+
+The Rust core (``native/src/roll.rs``) runs the same steps when the native
+library is present (2026-11-03); this module is the reference and the
+fallback.
 """
 
 from __future__ import annotations
@@ -23,6 +27,8 @@ from dataclasses import dataclass
 from typing import Sequence, Tuple
 
 import numpy as np
+
+from .native_core import get_native_core
 
 
 GROUPS = 20
@@ -74,8 +80,31 @@ def channel_shifts(densities: Sequence[np.ndarray]) -> np.ndarray:
     return shifts
 
 
+def _native():
+    native = get_native_core()
+    return native if native is not None and native.analysis else None
+
+
 def detect(densities: Sequence[np.ndarray]) -> RollLight:
     """Split the roll's frames into tungsten-lit and daylight-lit."""
+    native = _native()
+    if native is not None:
+        frames = [np.asarray(d, dtype=np.float64).reshape(-1, 3) for d in densities]
+        if not frames or any(not len(d) for d in frames):
+            raise ValueError("every frame needs picture pixels")
+        shifts, tungsten, cut = native.roll_light(frames)
+        warmth = shifts[:, 0] - shifts[:, 1]
+        return RollLight(
+            red_shift=tuple(float(v) for v in shifts[:, 0]),
+            blue_shift=tuple(float(v) for v in shifts[:, 1]),
+            warmth=tuple(float(v) for v in warmth),
+            tungsten=tuple(bool(v) for v in tungsten),
+            cut=cut,
+        )
+    return _detect_python(densities)
+
+
+def _detect_python(densities: Sequence[np.ndarray]) -> RollLight:
     shifts = channel_shifts(densities)
     warmth = shifts[:, 0] - shifts[:, 1]
     tungsten = np.zeros(len(warmth), dtype=bool)
