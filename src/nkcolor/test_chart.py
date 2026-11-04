@@ -10,14 +10,19 @@ the color patches WITHOUT doing CV, like just identify the histogram buckets
 and get the center of them"; the tool the user means is a vectorscope).
 ``find_patches`` reads the scan inside the corners as density. Each patch is
 flat, so its pixels fill one sharp peak of the density histogram; each peak
-is a patch, its value the mean of the pixels in the peak. A second histogram,
-of where that peak's pixels sit, puts the patch at its densest place and
-drops colour that is spread over the chart. A patch must fill its measuring
-circle about as well as the other patches do; chart borders and gaps do
-not. The greys are the patches on one line in density space, where all three
+is a patch. Its colour is a statistic of the histogram alone: the mean of
+every pixel inside the corners that belongs to the peak, wherever it sits
+(user direction, 2026-11-04: "we shouldn't be determining test chart color
+geometrically but via statistics"). A second histogram, of where that peak's
+pixels sit, only places the patch for display and drops colour that is
+spread over the chart. A patch must fill its measuring circle about as well
+as the other patches do; chart borders and gaps do not. The greys are the patches on one line in density space, where all three
 densities rise together, followed through the bend at each end of the
-scale. Until 2026-11-03 the user dragged one rectangle per patch; such
-saved rectangles are still measured (``patch_mean``).
+scale. Until 2026-11-03 the user dragged one rectangle per patch. A patch
+measured again from its rectangle (``patch_colour``) uses the rectangle only
+to pick its peak; the colour is again the peak's statistic over the chart.
+``patch_mean``, the plain mean inside a rectangle, is kept for reading
+rectangles saved before.
 
 Coordinates. Corners are in source coordinates and patch rectangles in chart
 view coordinates; both are fractions of their image's width and height.
@@ -200,6 +205,13 @@ FIND_SIZE = 360
 DENSITY_CELL = 0.025
 #: A peak's pixels lie within this density of its centre.
 PEAK_RADIUS = 0.04
+#: A patch's colour is the mean of the pixels within this density of its
+#: peak's centre. Tighter than ``PEAK_RADIUS``: on the XA chart the black
+#: patch shares its colour with the chart's black case and gaps, and 0.04
+#: took in six times the patch's pixels and read 0.014 thin; 0.02 reads
+#: within 0.006 of the hand-marked greys. Below 0.02 patches are missed, so
+#: finding keeps 0.04.
+COLOUR_RADIUS = 0.02
 #: Position histogram cell, and the measuring circle's radius, as fractions
 #: of the chart view. A ColorChecker patch is about 0.13 by 0.19 of it.
 PLACE_CELL = 0.04
@@ -295,13 +307,45 @@ def _grey_chain(points):
     return chain
 
 
+def _peak(density: np.ndarray, centre: np.ndarray, radius: float = PEAK_RADIUS) -> Tuple[np.ndarray, np.ndarray]:
+    """Move ``centre`` to the mean of the pixels within ``radius`` of it,
+    three times. Returns the peak's centre and its pixels (a mask)."""
+    centre = np.asarray(centre, dtype=np.float64)
+    for _ in range(3):
+        near = np.linalg.norm(density - centre, axis=1) < radius
+        if not near.any():
+            return centre, near
+        centre = density[near].mean(axis=0)
+    return centre, np.linalg.norm(density - centre, axis=1) < radius
+
+
+def patch_colour(source16: np.ndarray, corners: Sequence[Sequence[float]], rect: Sequence[float]) -> Tuple[np.ndarray, int]:
+    """A patch's mean 16-bit code from the chart's statistics.
+
+    The pixels inside ``rect`` (chart view fractions) only pick the density
+    histogram peak; the value is the mean of every pixel inside the corners
+    in that peak. Returns the code and the pixel count.
+    """
+    transform = corner_map(corners)
+    codes, places = _chart_view_codes(source16, transform, corners, FIND_SIZE)
+    x0, y0, x1, y1 = (float(v) for v in rect)
+    inside = (places[:, 0] >= x0) & (places[:, 0] <= x1) & (places[:, 1] >= y0) & (places[:, 1] <= y1)
+    if inside.sum() < MIN_PATCH_PIXELS:
+        raise ValueError("the patch covers too few pixels")
+    density = -np.log10(np.maximum(codes, 1.0) / 65535.0)
+    _centre, near = _peak(density, np.median(density[inside], axis=0), COLOUR_RADIUS)
+    if not near.any():
+        raise ValueError("the patch has no histogram peak")
+    return codes[near].mean(axis=0), int(near.sum())
+
+
 def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> list:
     """The patches of the chart inside ``corners``, found from histograms.
 
     Each patch: ``kind`` "grey" or "color", ``rect`` (a square inside the
     patch, chart view fractions, for display), ``code`` (the mean 16-bit code
-    of its pixels) and ``pixels``. Greys come first, thin to dense on the
-    negative.
+    of every pixel in its histogram peak) and ``pixels`` (their count). Greys
+    come first, thin to dense on the negative.
     """
     transform = corner_map(corners)
     codes, places = _chart_view_codes(source16, transform, corners, FIND_SIZE)
@@ -310,14 +354,13 @@ def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> li
     density = -np.log10(np.maximum(codes, 1.0) / 65535.0)
     minimum = max(8, MIN_PEAK_SHARE * len(density))
     found = []
-    for centre in _peaks(density, minimum):
-        for _ in range(3):
-            near = np.linalg.norm(density - centre, axis=1) < PEAK_RADIUS
-            if not near.any():
-                break
-            centre = density[near].mean(axis=0)
+    for seed in _peaks(density, minimum):
+        centre, near = _peak(density, seed)
         if not near.any():
             continue
+        # From the histogram's own peak cell: the wide peak's mean is already
+        # pulled by colour near the patch's
+        _centre, colour = _peak(density, seed, COLOUR_RADIUS)
         where = places[near]
         cells, counts = np.unique(np.floor(where / PLACE_CELL).astype(np.int64), axis=0, return_counts=True)
         spot = (cells[np.argmax(counts)] + 0.5) * PLACE_CELL
@@ -327,8 +370,12 @@ def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> li
         members = np.flatnonzero(near)[here]
         if len(members) < minimum:
             continue
-        patch = {"density": density[members].mean(axis=0), "code": codes[members].mean(axis=0),
-                 "center": spot, "count": int(len(members))}
+        # The place only decides whether this is a patch and where to draw
+        # it; the colour is the whole peak's
+        if not colour.any():
+            continue
+        patch = {"density": density[colour].mean(axis=0), "code": codes[colour].mean(axis=0),
+                 "center": spot, "count": int(len(members)), "pixels": int(colour.sum())}
         same = [other for other in found if np.linalg.norm(other["center"] - spot) < PLACE_RADIUS]
         if same:
             if same[0]["count"] >= patch["count"]:
@@ -350,12 +397,12 @@ def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> li
             "kind": "grey" if k in greys else "color",
             "rect": [x - half, y - half, x + half, y + half],
             "code": [float(v) for v in patch["code"]],
-            "pixels": int(patch["count"]),
+            "pixels": int(patch["pixels"]),
         })
     return result
 
 
 __all__ = [
     "KINDS", "MARGIN", "corner_map", "corners_around", "find_patches", "move_rect", "order_corners",
-    "patch_mean", "view_size", "warp_view",
+    "patch_colour", "patch_mean", "view_size", "warp_view",
 ]

@@ -140,6 +140,21 @@ def test_the_patches_and_greys_are_found_from_histograms():
     assert all(p["pixels"] > 100 for p in patches)
 
 
+def test_a_patch_colour_is_its_histogram_peak_over_the_chart():
+    """User direction (2026-11-04): "we shouldn't be determining test chart
+    color geometrically but via statistics". A rectangle only picks the peak:
+    a tiny one in a grey patch gives the whole peak's colour and pixel count."""
+    from nkcolor.test_chart import find_patches, patch_colour
+
+    image, corners, greys = _synthetic_chart(np.random.default_rng(5))
+    first = find_patches(image, corners)[0]
+    x0, y0, x1, y1 = first["rect"]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    code, pixels = patch_colour(image, corners, (cx - 0.012, cy - 0.012, cx + 0.012, cy + 0.012))
+    assert np.allclose(-np.log10(code / 65535.0), greys[0], atol=0.01)
+    assert pixels == first["pixels"] and pixels > 100
+
+
 XA = Path(__file__).resolve().parents[2] / "images/250d test charts xa"
 
 
