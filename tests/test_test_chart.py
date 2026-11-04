@@ -7,6 +7,7 @@ straightens the chart into a large view, where the patches are marked.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -99,3 +100,62 @@ def test_old_guide_marks_move_onto_corners_over_the_same_pixels():
         assert count_after == count_before and np.allclose(after, before)
         # The moved rectangle is the same box, only larger
         assert moved[2] - moved[0] > (rect[2] - rect[0]) * 5
+
+
+def _synthetic_chart(rng, noise=60.0):
+    """A 4 by 6 chart on a dark surround: 6 greys whose densities bend at
+    both ends, 18 coloured patches, black gaps; then grain."""
+    height, width = 400, 600
+    image = np.full((height, width, 3), 60000.0)
+    left, top, pitch = 90, 60, 70
+    green = np.linspace(0.55, 1.45, 6)
+    greys = np.column_stack([0.82 * green - 0.02 * (green - 1.0) ** 2 * 4, green, 0.95 * green + 0.06])
+    colours = rng.uniform(0.3, 1.5, (18, 3))
+    colours[:, 0] += 0.4  # well off the grey line
+    densities = list(greys) + list(colours)
+    image[top - 10:top + 4 * pitch + 10, left - 10:left + 6 * pitch + 10] = 65535 * 10 ** -1.9
+    for index, value in enumerate(densities):
+        row, column = (3, index) if index < 6 else divmod(index - 6, 6)
+        y, x = top + row * pitch, left + column * pitch
+        image[y + 6:y + pitch - 6, x + 6:x + pitch - 6] = 65535 * 10 ** -np.asarray(value)
+    image += rng.normal(0, noise, image.shape)
+    corners = [[(left - 10) / width, (top - 10) / height], [(left + 6 * pitch + 10) / width, (top - 10) / height],
+               [(left + 6 * pitch + 10) / width, (top + 4 * pitch + 10) / height],
+               [(left - 10) / width, (top + 4 * pitch + 10) / height]]
+    return np.clip(np.round(image), 0, 65535).astype(np.uint16), corners, greys
+
+
+def test_the_patches_and_greys_are_found_from_histograms():
+    """User direction (2026-11-03): find the patches from the histogram, no
+    boxes. All 24 patches; the 6 greys, thin to dense, at their densities."""
+    from nkcolor.test_chart import find_patches
+
+    image, corners, greys = _synthetic_chart(np.random.default_rng(3))
+    patches = find_patches(image, corners)
+    assert len(patches) == 24
+    found = [p for p in patches if p["kind"] == "grey"]
+    assert len(found) == 6 and patches[:6] == found
+    density = -np.log10(np.array([p["code"] for p in found]) / 65535.0)
+    assert np.allclose(density, greys, atol=0.01)
+    assert all(p["pixels"] > 100 for p in patches)
+
+
+XA = Path(__file__).resolve().parents[2] / "images/250d test charts xa"
+
+
+@pytest.mark.skipif(not XA.exists(), reason="the XA chart roll is not present")
+def test_the_xa_chart_greys_match_the_hand_marked_greys(tmp_path):
+    """Frame 018 of the XA 250D chart roll; the corners are the chart's, and
+    the grey densities are the user's hand-marked patches (2026-10-30)."""
+    from nkcolor.nikon.edit import NikonEditSession
+    from nkcolor.test_chart import find_patches
+
+    path = XA / "Olympus XA Vision3 250D Lake Valhalla (018).tiff"
+    editor = NikonEditSession(path, cache_root=tmp_path, preview_qualities=(), verify=False)
+    corners = [[0.3371, 0.153], [0.3357, 0.4516], [0.4716, 0.4531], [0.473, 0.1545]]
+    patches = find_patches(np.asarray(editor.sources["editor"])[..., :3], corners)
+    marked = [[0.598, 0.693, 0.633], [0.769, 0.922, 0.867], [0.907, 1.115, 1.052],
+              [1.014, 1.268, 1.218], [1.092, 1.363, 1.321], [1.151, 1.428, 1.388]]
+    found = -np.log10(np.array([p["code"] for p in patches if p["kind"] == "grey"]) / 65535.0)
+    assert len(patches) == 24
+    assert np.allclose(found, marked, atol=0.01)

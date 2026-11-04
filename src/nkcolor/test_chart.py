@@ -1,12 +1,23 @@
-"""Measure test chart patches that the user marks by hand.
+"""Find and measure the patches of a test chart inside 4 corners.
 
-User direction (2026-10-30): the user marks test charts by hand. On a frame
-the user clicks the 4 corners of the chart. A perspective map from those
-corners crops and straightens the chart so it fills the marking view, large,
-with square patches. On that chart view the user drags one rectangle per
-patch: grey patches, and the red, green, and blue primaries. Each patch is
-the average of every scan pixel inside its rectangle, mapped back to the
-scan through the inverse map.
+User direction (2026-10-30): on a frame the user clicks the 4 corners of the
+chart. A perspective map from those corners crops and straightens the chart
+so it fills the marking view, large, with square patches.
+
+The patches are found from a colour histogram (user direction, 2026-11-03:
+"no point in having user specifiable boxes on the test chart ... we detect
+the color patches WITHOUT doing CV, like just identify the histogram buckets
+and get the center of them"; the tool the user means is a vectorscope).
+``find_patches`` reads the scan inside the corners as density. Each patch is
+flat, so its pixels fill one sharp peak of the density histogram; each peak
+is a patch, its value the mean of the pixels in the peak. A second histogram,
+of where that peak's pixels sit, puts the patch at its densest place and
+drops colour that is spread over the chart. A patch must fill its measuring
+circle about as well as the other patches do; chart borders and gaps do
+not. The greys are the patches on one line in density space, where all three
+densities rise together, followed through the bend at each end of the
+scale. Until 2026-11-03 the user dragged one rectangle per patch; such
+saved rectangles are still measured (``patch_mean``).
 
 Coordinates. Corners are in source coordinates and patch rectangles in chart
 view coordinates; both are fractions of their image's width and height.
@@ -25,7 +36,9 @@ from typing import Sequence, Tuple
 import numpy as np
 
 
-KINDS = ("grey", "red", "green", "blue")
+#: "color" is a found patch that is not grey; red, green and blue are kinds
+#: of the hand-marked patches saved before 2026-11-03.
+KINDS = ("grey", "color", "red", "green", "blue")
 #: A patch needs at least this many scan pixels.
 MIN_PATCH_PIXELS = 4
 #: The chart corners sit this far inside the chart view, as a fraction of it.
@@ -181,7 +194,168 @@ def corners_around(rects: Sequence[Sequence[float]], transform: np.ndarray) -> l
     return [[float(x), float(y)] for x, y in source]
 
 
+#: Long side of the chart view that ``find_patches`` reads, in pixels.
+FIND_SIZE = 360
+#: Density histogram cell width.
+DENSITY_CELL = 0.025
+#: A peak's pixels lie within this density of its centre.
+PEAK_RADIUS = 0.04
+#: Position histogram cell, and the measuring circle's radius, as fractions
+#: of the chart view. A ColorChecker patch is about 0.13 by 0.19 of it.
+PLACE_CELL = 0.04
+PLACE_RADIUS = 0.05
+#: A peak needs this share of the chart's pixels.
+MIN_PEAK_SHARE = 0.002
+#: A patch fills its circle at least this well, against the median patch.
+MIN_FILL = 0.8
+#: Greys: at most this far from their line, in density; the line at most this
+#: many degrees from equal densities; each step past the line's ends turns
+#: at most this many degrees and is at most this long.
+GREY_TOLERANCE = 0.035
+GREY_ANGLE = 35.0
+GREY_BEND = 25.0
+GREY_STEP = 0.45
+
+
+def _chart_view_codes(source16, transform, corners, size):
+    """The scan inside the corners as a chart view in the chart's proportions,
+    read at twice ``size`` and averaged 2 by 2 to calm the grain. Returns the
+    codes and positions (view fractions) of the pixels inside the corners."""
+    image = np.asarray(source16)[..., :3]
+    height, width = image.shape[:2]
+    across, down = view_size(corners, width, height)
+    scale = size / max(across, down)
+    out_width = max(2, 2 * int(round(across * scale)))
+    out_height = max(2, 2 * int(round(down * scale)))
+    view = warp_view(image, transform, (out_width, out_height)).astype(np.float64)
+    view = view.reshape(out_height // 2, 2, out_width // 2, 2, 3).mean(axis=(1, 3))
+    ys, xs = np.mgrid[0:view.shape[0], 0:view.shape[1]]
+    fx, fy = (xs + 0.5) / view.shape[1], (ys + 0.5) / view.shape[0]
+    inside = (fx > MARGIN) & (fx < 1 - MARGIN) & (fy > MARGIN) & (fy < 1 - MARGIN)
+    inside &= np.all(view >= 1.0, axis=2)
+    return view[inside], np.column_stack([fx[inside], fy[inside]])
+
+
+def _peaks(density, minimum):
+    """Density histogram cells that hold the most pixels among their 26 neighbours."""
+    cells = np.floor(density / DENSITY_CELL).astype(np.int64)
+    keys, counts = np.unique(cells, axis=0, return_counts=True)
+    lookup = dict(zip(map(tuple, keys), counts))
+    around = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+    return [
+        (np.asarray(key, dtype=np.float64) + 0.5) * DENSITY_CELL
+        for key, count in zip(map(tuple, keys), counts)
+        if count >= minimum and all(lookup.get((key[0] + a, key[1] + b, key[2] + c), 0) <= count
+                                    for a, b, c in around)
+    ]
+
+
+def _grey_chain(points):
+    """Indexes of the greys among patch densities, from thin to dense."""
+    best = []
+    equal = np.ones(3) / np.sqrt(3.0)
+    for i in range(len(points)):
+        for j in range(len(points)):
+            if points[j][1] - points[i][1] < 0.15:
+                continue
+            direction = (points[j] - points[i]) / np.linalg.norm(points[j] - points[i])
+            if np.degrees(np.arccos(np.clip(direction @ equal, -1.0, 1.0))) > GREY_ANGLE:
+                continue
+            offset = points - points[i]
+            distance = np.linalg.norm(offset - np.outer(offset @ direction, direction), axis=1)
+            line = sorted(np.flatnonzero(distance < GREY_TOLERANCE), key=lambda k: points[k][1])
+            if len(line) > len(best) or (
+                len(line) == len(best) and np.ptp(points[line, 1]) > np.ptp(points[best, 1])
+            ):
+                best = line
+    if len(best) < 3:
+        return []
+    chain = [int(k) for k in best]
+    for end in (0, -1):
+        while True:
+            before, last = (points[chain[1]], points[chain[0]]) if end == 0 else (points[chain[-2]], points[chain[-1]])
+            step = (last - before) / np.linalg.norm(last - before)
+            options = []
+            for k in range(len(points)):
+                if k in chain:
+                    continue
+                move = points[k] - last
+                length = float(np.linalg.norm(move))
+                if 0.03 <= length <= GREY_STEP and np.degrees(
+                    np.arccos(np.clip(move @ step / length, -1.0, 1.0))
+                ) <= GREY_BEND:
+                    options.append((length, k))
+            if not options:
+                break
+            k = min(options)[1]
+            if end == 0:
+                chain.insert(0, k)
+            else:
+                chain.append(k)
+    return chain
+
+
+def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> list:
+    """The patches of the chart inside ``corners``, found from histograms.
+
+    Each patch: ``kind`` "grey" or "color", ``rect`` (a square inside the
+    patch, chart view fractions, for display), ``code`` (the mean 16-bit code
+    of its pixels) and ``pixels``. Greys come first, thin to dense on the
+    negative.
+    """
+    transform = corner_map(corners)
+    codes, places = _chart_view_codes(source16, transform, corners, FIND_SIZE)
+    if not len(codes):
+        return []
+    density = -np.log10(np.maximum(codes, 1.0) / 65535.0)
+    minimum = max(8, MIN_PEAK_SHARE * len(density))
+    found = []
+    for centre in _peaks(density, minimum):
+        for _ in range(3):
+            near = np.linalg.norm(density - centre, axis=1) < PEAK_RADIUS
+            if not near.any():
+                break
+            centre = density[near].mean(axis=0)
+        if not near.any():
+            continue
+        where = places[near]
+        cells, counts = np.unique(np.floor(where / PLACE_CELL).astype(np.int64), axis=0, return_counts=True)
+        spot = (cells[np.argmax(counts)] + 0.5) * PLACE_CELL
+        for _ in range(3):
+            here = np.linalg.norm(where - spot, axis=1) < PLACE_RADIUS
+            spot = where[here].mean(axis=0)
+        members = np.flatnonzero(near)[here]
+        if len(members) < minimum:
+            continue
+        patch = {"density": density[members].mean(axis=0), "code": codes[members].mean(axis=0),
+                 "center": spot, "count": int(len(members))}
+        same = [other for other in found if np.linalg.norm(other["center"] - spot) < PLACE_RADIUS]
+        if same:
+            if same[0]["count"] >= patch["count"]:
+                continue
+            found.remove(same[0])
+        found.append(patch)
+    if not found:
+        return []
+    typical = float(np.median([patch["count"] for patch in found]))
+    found = [patch for patch in found if patch["count"] >= MIN_FILL * typical]
+    greys = _grey_chain(np.array([patch["density"] for patch in found])) if found else []
+    order = greys + [k for k in range(len(found)) if k not in greys]
+    half = PLACE_RADIUS * 0.7
+    result = []
+    for k in order:
+        patch = found[k]
+        x, y = (float(v) for v in patch["center"])
+        result.append({
+            "kind": "grey" if k in greys else "color",
+            "rect": [x - half, y - half, x + half, y + half],
+            "code": [float(v) for v in patch["code"]],
+            "pixels": int(patch["count"]),
+        })
+    return result
+
+
 __all__ = [
-    "KINDS", "MARGIN", "corner_map", "corners_around", "move_rect", "order_corners", "patch_mean",
-    "view_size", "warp_view",
+    "KINDS", "MARGIN", "corner_map", "corners_around", "find_patches", "move_rect", "order_corners",
+    "patch_mean", "view_size", "warp_view",
 ]
