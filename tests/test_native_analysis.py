@@ -1,8 +1,8 @@
 """The Rust roll analysis and banding match the Python reference (2026-11-03).
 
 User: port roll analysis to Rust. Each Rust function is compared with the
-Python module it replaces, on the same input. Banding, the chart detector and
-the light split must agree to the last bit. The grey-scale search smooths
+Python module it replaces, on the same input. Banding and the light split
+must agree to the last bit. The chart detector was removed (2026-11-03). The grey-scale search smooths
 with a sum that NumPy hands to the platform's BLAS, so it must agree to
 1e-12 and pick the same points.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from nkcolor import banding_frame, roll_chart, roll_grey, roll_light
+from nkcolor import banding_frame, roll_grey, roll_light
 from nkcolor.native_core import get_native_core
 
 
@@ -62,23 +62,6 @@ def test_banding_corrects_in_place(native):
     expected = banding_frame.apply(image, measured)
     banding_frame.apply(image, measured, out=image)
     assert np.array_equal(image, expected)
-
-
-FIXTURE = Path(__file__).with_name("fixtures-colorchecker-chart-image.npz")
-
-
-def test_chart_image_and_detection_match_python(native, monkeypatch):
-    rng = np.random.default_rng(4)
-    picture = rng.integers(0, 65536, (700, 1000, 3), dtype=np.uint16)
-    with np.load(FIXTURE) as saved:
-        images = [saved["chart"], saved["scene"]]
-    images += [np.ascontiguousarray(np.rot90(images[0], turn)) for turn in (1, 2, 3)]
-    native_image = roll_chart.chart_image(picture)
-    found = [roll_chart.detect(image).to_mapping() for image in images]
-    _python(monkeypatch, roll_chart)
-    assert np.array_equal(native_image, roll_chart.chart_image(picture))
-    assert found == [roll_chart.detect(image).to_mapping() for image in images]
-    assert [value["found"] for value in found] == [True, False, True, True, True]
 
 
 def _light_frame(rng, red_shift, blue_shift, count=20000):

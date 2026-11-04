@@ -183,12 +183,6 @@ fn multiply_add(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-/// `np.round` (half to even) of a float64.
-#[inline]
-pub fn round_even(value: f64) -> f64 {
-    value.round_ties_even()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

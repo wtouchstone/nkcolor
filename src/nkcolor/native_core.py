@@ -219,8 +219,6 @@ class NativeCore:
             "nkcolor_banding_apply": (
                 _U16_POINTER, size, size, size, size, _U16_POINTER, size, size, size,
                 _F64_POINTER),
-            "nkcolor_roll_chart_image": (_U16_POINTER, size, size, size, _U16_POINTER),
-            "nkcolor_roll_chart_detect": (_U16_POINTER, size, size, _F64_POINTER),
             "nkcolor_roll_light": (
                 _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER, u8, _F64_POINTER),
             "nkcolor_roll_neutral_weights": (_U16_POINTER, size, _F64_POINTER),
@@ -232,7 +230,6 @@ class NativeCore:
             function = getattr(self.library, name)
             function.argtypes = argtypes
             function.restype = ctypes.c_int
-        self.library.nkcolor_roll_chart_values.restype = ctypes.c_size_t
 
     @staticmethod
     def _u16_pointer(value: np.ndarray):
@@ -324,28 +321,6 @@ class NativeCore:
         if status:
             raise RuntimeError(f"native banding correction failed with status {status}")
         return out
-
-    def roll_chart_image(self, picture: np.ndarray, block: int) -> np.ndarray:
-        source = np.ascontiguousarray(np.asarray(picture)[..., :3], dtype=np.uint16)
-        height, width = source.shape[:2]
-        output = np.empty((height // block, width // block, 3), dtype=np.uint16)
-        status = self.library.nkcolor_roll_chart_image(
-            self._u16_pointer(source), height, width, block, self._u16_pointer(output)
-        )
-        if status:
-            raise RuntimeError(f"native chart image failed with status {status}")
-        return output
-
-    def roll_chart_detect(self, image: np.ndarray) -> np.ndarray:
-        source = np.ascontiguousarray(np.asarray(image)[..., :3], dtype=np.uint16)
-        result = np.zeros(int(self.library.nkcolor_roll_chart_values()), dtype=np.float64)
-        status = self.library.nkcolor_roll_chart_detect(
-            self._u16_pointer(source), source.shape[0], source.shape[1],
-            result.ctypes.data_as(_F64_POINTER),
-        )
-        if status:
-            raise RuntimeError(f"native chart detection failed with status {status}")
-        return result
 
     def roll_light(self, densities):
         values, counts = self._rows(densities, 3)

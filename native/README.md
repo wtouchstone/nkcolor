@@ -6,8 +6,9 @@ application, output edits, display conversion, and the final Nikon builder
 table combination. Python loads it when the platform library is present. The
 Python implementations remain the reference and fallback.
 
-Since 2026-11-03 it also runs the roll analysis (`roll.rs`: chart image and
-detection, light split, neutral weights, grey-scale search) and the per-frame
+Since 2026-11-03 it also runs the roll analysis (`roll.rs`: light split,
+neutral weights, grey-scale search; the chart detector was removed on
+2026-11-03) and the per-frame
 banding measurement and correction (`banding.rs`). `npy.rs` reproduces
 NumPy's own arithmetic order (block-wise pairwise sums, linear percentiles,
 `interp`), so these match the Python reference with NumPy 2 to the bit,

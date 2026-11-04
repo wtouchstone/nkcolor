@@ -93,62 +93,6 @@ pub unsafe extern "C" fn nkcolor_banding_apply(
     0
 }
 
-/// Whole-block means of a contiguous RGB picture for chart detection.
-///
-/// # Safety
-///
-/// `picture` addresses height * width * 3 values; `output` addresses
-/// (height / block) * (width / block) * 3.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nkcolor_roll_chart_image(
-    picture: *const u16,
-    height: usize,
-    width: usize,
-    block: usize,
-    output: *mut u16,
-) -> i32 {
-    if picture.is_null() || output.is_null() {
-        return INVALID_POINTER;
-    }
-    if block == 0 || height < block || width < block {
-        return INVALID_ARGUMENT;
-    }
-    let picture = unsafe { slice::from_raw_parts(picture, height * width * 3) };
-    let output = unsafe { slice::from_raw_parts_mut(output, (height / block) * (width / block) * 3) };
-    roll::chart_image(picture, height, width, block, output);
-    0
-}
-
-/// Look for a 24-patch color checker in a chart image.
-///
-/// # Safety
-///
-/// `image` addresses height * width * 3 values; `result` addresses
-/// `nkcolor_roll_chart_values()` values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nkcolor_roll_chart_detect(
-    image: *const u16,
-    height: usize,
-    width: usize,
-    result: *mut f64,
-) -> i32 {
-    if image.is_null() || result.is_null() {
-        return INVALID_POINTER;
-    }
-    if height == 0 || width == 0 {
-        return INVALID_ARGUMENT;
-    }
-    let image = unsafe { slice::from_raw_parts(image, height * width * 3) };
-    let result = unsafe { slice::from_raw_parts_mut(result, roll::DETECTION_VALUES) };
-    roll::detect(image, height, width, result);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nkcolor_roll_chart_values() -> usize {
-    roll::DETECTION_VALUES
-}
-
 /// Each frame's red and blue shift, which frames are tungsten, and the cut.
 ///
 /// # Safety
