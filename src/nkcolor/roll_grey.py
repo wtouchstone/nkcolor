@@ -20,13 +20,18 @@ the population that runs through every density. Each point is refined to the
 weighted mean of the cells near it. Groups with too few pixels are not
 reported.
 
-Which pixels are grey (user report, 2026-10-29). On a roll full of warm,
-tungsten-lit interiors, the largest population is warm, and the path found
-from the negative alone followed it. So each pixel is weighted by how close
-to neutral it comes out of the inversion (``neutral_weights``). The caller
-renders the roll, finds the grey scale with those weights, applies the
-curves, and renders again; a few passes settle on the pixels the inversion
-itself renders grey.
+Which pixels are grey (user direction, 2026-11-03: "there has to be a more
+efficient way of finding neutral greys than running nikon's inversion
+MULTIPLE TIMES ... what does nkscan do to find neutrals do that"). Nikon
+Scan's negative analyzer (``LS5000.md3:0x100100d0``, transcribed in
+``nikon.builder._analyze_prescan_python``) finds its neutral pixels in one
+pass and renders nothing: it scales each pixel by the analyzer exposure,
+divides the channels by Nikon's fixed characteristic offsets, and keeps a
+pixel whose channel ratios all lie between 1/3 and 3 (1/8 and 8 on the
+LS-8000). ``nikon_neutral_mask`` is that gate, with the binary's own
+constants and reject rule. The search below runs once over the pixels the
+gate keeps. Until 2026-11-03 each pixel was weighted by how grey Nikon's
+inversion rendered it (``neutral_weights``), over four render passes.
 
 Inputs are pixels only. The method has no film type, stock, or metadata.
 
@@ -44,7 +49,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from .native_core import get_native_core
-from .nikon import roll_negative
+from .nikon import builder, roll_negative
 
 
 FS16 = 65535
@@ -70,13 +75,64 @@ STEP_CELLS = 3
 NEUTRAL_SIGMA = 0.2
 #: Rendered pixels outside this range are clipped or too dark to judge.
 RENDER_RANGE = (0.03, 0.97)
-#: Render, weigh, and find the grey scale this many times.
-PASSES = 4
 
 
 def _native():
     native = get_native_core()
     return native if native is not None and native.analysis else None
+
+
+def nikon_neutral_mask(
+    codes16: np.ndarray,
+    exposure: Sequence[float],
+    variant: builder.BuilderVariant = builder.SMALL_SCANNER_BUILDER,
+    densities: Sequence[float] = builder.DEFAULT_DENSITIES,
+    per_channel: bool = False,
+) -> np.ndarray:
+    """Nikon Scan's neutral gate for one frame's pixel rows, one pass.
+
+    ``codes16`` holds one RGB row per pixel, in raster order. ``exposure``
+    puts them in the analyzer's scale: Nikon multiplies its meter codes by
+    the analyzer exposure (``ScannerPipeline.analyzer_exposure``); scan
+    codes first need the meter over the scan exposure. The test is the
+    binary's, from ``builder._analyze_prescan_python``: the three channel
+    ratios against Nikon's characteristic offsets, the variant's ratio
+    limits, and the rule that accepts every later pixel once 90% of the
+    frame is rejected (``builder._balanced_mask``). Nikon gates each channel
+    on its own (``per_channel`` returns those three masks); a grey here
+    passes the gate in all three channels.
+    """
+    rows = np.asarray(codes16).reshape(-1, 3)
+    values = rows.astype(np.float64) * np.asarray(exposure, dtype=np.float64).reshape(3)
+    density = np.asarray(densities, dtype=np.float64).reshape(3)
+    balance = 10.0 ** np.array([
+        density[1] - density[0],
+        density[2] - density[0],
+        density[2] - density[1],
+    ])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratios = np.column_stack([
+            values[:, 0] / (balance[0] * values[:, 1]),
+            values[:, 0] / (balance[1] * values[:, 2]),
+            values[:, 1] / (balance[2] * values[:, 2]),
+        ])
+    valid = (ratios > variant.ratio_low) & (ratios < variant.ratio_high)
+    masks = np.column_stack([
+        builder._balanced_mask(
+            valid[:, first], valid[:, second], rows.shape[0],
+            require_both=variant.require_both_ratios,
+        )
+        for first, second in ((0, 1), (0, 2), (1, 2))
+    ])
+    return masks if per_channel else np.all(masks, axis=1)
+
+
+def nikon_gate_exposure(captured, meter, startup, profile) -> np.ndarray:
+    """The scale that puts scan codes where Nikon's analyzer reads its meter."""
+    captured = np.maximum(np.asarray(captured, dtype=np.float64), 1.0)
+    meter = np.maximum(np.asarray(meter, dtype=np.float64), 1.0)
+    startup = np.asarray(startup, dtype=np.float64)
+    return meter / captured * np.asarray(profile.analyzer_exposure(startup, meter), dtype=np.float64)
 
 
 def neutral_weights_codes(rendered16: np.ndarray) -> np.ndarray:
@@ -362,6 +418,7 @@ def neutralizing_curves(
 
 
 __all__ = [
-    "CURVE_POINTS", "GreyScale", "PASSES", "grey_scale", "neutral_weights", "neutral_weights_codes",
+    "CURVE_POINTS", "GreyScale", "grey_scale", "neutral_weights", "neutral_weights_codes",
+    "nikon_gate_exposure", "nikon_neutral_mask",
     "neutralizing_curves", "picture_density", "picture_rows",
 ]

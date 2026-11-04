@@ -125,3 +125,29 @@ def test_neutral_weights_favour_grey_and_skip_clipped_or_dark_pixels():
     assert 0.2 < w[1] < 0.8
     assert w[2] < 0.01
     assert w[3] == 0.0 and w[4] == 0.0
+
+
+def test_the_neutral_gate_keeps_the_pixels_nikons_analyzer_keeps():
+    """User direction (2026-11-03): find neutrals the way Nikon Scan does.
+    Each channel's gated codes give the same balanced limits as the
+    transcribed analyzer (``LS5000.md3:0x100100d0``), on both scanner
+    families."""
+    from nkcolor.nikon import builder
+    from nkcolor.roll_grey import nikon_neutral_mask
+
+    rng = np.random.default_rng(7)
+    image = rng.integers(200, 65000, (60, 80, 3)).astype(np.uint16)
+    image[:20, :, 0] //= 9  # a strongly coloured band the gate rejects
+    exposure = (1.4, 0.9, 0.7)
+    for variant in (builder.SMALL_SCANNER_BUILDER, builder.LS8000_BUILDER):
+        ranges = builder._analyze_prescan_python(image, exposure=exposure, variant=variant)
+        rows = image.reshape(-1, 3)
+        masks = nikon_neutral_mask(rows, exposure, variant=variant, per_channel=True)
+        for channel in range(3):
+            codes = rows[masks[:, channel], channel]
+            population = rows.shape[0] if variant.balanced_threshold_uses_rectangle else codes.size
+            low, high = builder._histogram_range(codes, int(population * builder.HISTOGRAM_FRACTION))
+            assert (low, high) == (ranges.balanced_low[channel], ranges.balanced_high[channel])
+        grey = nikon_neutral_mask(rows, exposure, variant=variant)
+        assert np.array_equal(grey, masks.all(axis=1))
+        assert 0 < grey.sum() < rows.shape[0]
