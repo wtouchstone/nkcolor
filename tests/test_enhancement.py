@@ -149,7 +149,7 @@ def test_dee_reuses_one_analysis_for_different_controls():
 def test_disabled_enhancement_keeps_existing_render_paths_identical():
     from nkcolor.nikon import EditSettings, NikonEditSession
 
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     plain = EditSettings.from_mapping({"cms": True})
     explicit = EditSettings.from_mapping(

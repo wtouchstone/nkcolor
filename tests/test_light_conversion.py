@@ -9,7 +9,7 @@ import pytest
 from nkcolor.nikon import light_conversion as lc
 from nkcolor.nikon.edit import EditSettings, NikonEditSession
 
-CAPTURE = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
 BASE = np.array([0.08, 0.40, 0.55])
 
 

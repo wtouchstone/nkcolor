@@ -30,7 +30,7 @@ from nkcolor.nikon.dee import DeeSettings
 
 FIXTURE = Path(__file__).with_name("fixtures-enhancement-dll-ab.npz")
 REPOSITORY = Path(__file__).resolve().parents[2]
-LS8000_CAPTURE = REPOSITORY / "captures/500t canon beach ls800/ETRSi Vision3 500T Cannon Beach(001).tiff"
+LS8000_CAPTURE = REPOSITORY / "images/nikon-capture/ls8000/500t canon beach ls800/ETRSi Vision3 500T Cannon Beach(001).tiff"
 MAX_ERROR = 2
 MEAN_ERROR = 0.5
 

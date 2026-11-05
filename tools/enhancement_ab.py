@@ -47,8 +47,8 @@ RUNNER = Path(__file__).resolve().parent / "drag_reference_runner.py"
 OUTPUT = ROOT / "diagnostics" / "enhancement-ab"
 FIXTURE = ROOT / "nkcolor" / "tests" / "fixtures-enhancement-dll-ab.npz"
 CAPTURES = (
-    ("ls8000", ROOT / "captures/500t canon beach ls800/ETRSi Vision3 500T Cannon Beach(001).tiff"),
-    ("ls50", ROOT / "captures/fuji 400 ecn2/Fuji 400 ECN-2 (011).tiff"),
+    ("ls8000", ROOT / "images/nikon-capture/ls8000/500t canon beach ls800/ETRSi Vision3 500T Cannon Beach(001).tiff"),
+    ("ls50", ROOT / "images/nikon-capture/ls50/fuji 400 ecn2/Fuji 400 ECN-2 (011).tiff"),
 )
 FULL_SCALE = 65535
 ROC_RAW = (0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100)

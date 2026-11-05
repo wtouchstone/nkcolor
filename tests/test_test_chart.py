@@ -155,7 +155,7 @@ def test_a_patch_colour_is_its_histogram_peak_over_the_chart():
     assert pixels == first["pixels"] and pixels > 100
 
 
-XA = Path(__file__).resolve().parents[2] / "images/250d test charts xa"
+XA = Path(__file__).resolve().parents[2] / "images/nikon-capture/ls50/250d test charts xa"
 
 
 @pytest.mark.skipif(not XA.exists(), reason="the XA chart roll is not present")

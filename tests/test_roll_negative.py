@@ -10,9 +10,9 @@ from nkcolor.nikon import light_conversion as lc
 from nkcolor.nikon import roll_negative as rn
 from nkcolor.nikon.edit import EditSettings, NikonEditSession
 
-CAPTURE = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
 REPO = Path(__file__).resolve().parents[2]
-ROLL_500T = REPO / "captures/500t canon beach ls800"
+ROLL_500T = REPO / "images/nikon-capture/ls8000/500t canon beach ls800"
 SLOPES = np.array([0.653, 0.63, 0.733])  # LS-8000 fixed-curve slopes
 
 

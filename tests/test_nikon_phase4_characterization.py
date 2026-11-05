@@ -19,7 +19,7 @@ import nkcolor.nikon.builder as builder_module
 from nkcolor.nikon.edit import EditSettings, NikonEditSession
 
 
-CAPTURE = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
 BUILDER_FIXTURE = Path(__file__).with_name("fixtures-nikon-builder-20260902.bin")
 SOURCE = np.asarray(
     (

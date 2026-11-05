@@ -42,7 +42,7 @@ src/nkcolor/nikon/       Exact Nikon reconstruction
 src/nkcolor/emulation/   Earlier fitted pixels-only approach
 src/nkcolor/assets/      Fixed tables and fitted calibration data
 docs/                    Architecture and capture format
-captures/                Local packed TIFF files; ignored by Git
+../images/               Test scans, outside this repository (see images/README.md there)
 tests/                   Independent checks for both paths
 ```
 

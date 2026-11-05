@@ -11,7 +11,7 @@ from nkcolor.nikon import assets, builder, grey_line
 from nkcolor.nikon import roll_negative as rn
 from nkcolor.nikon.edit import EditSettings, NikonEditSession
 
-CAPTURE = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
 MASTER, TEMPLATES = builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")
 CURVES = grey_line.NikonCurves(MASTER, TEMPLATES)
 # A film base 0.15 density above Nikon's start in every channel

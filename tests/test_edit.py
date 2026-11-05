@@ -313,7 +313,7 @@ def test_concurrent_precalibration_matrix_work_runs_independently(monkeypatch):
 
 
 def test_source_transform_precedes_nikon_preview_and_full_processing():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     raw = NikonEditSession(capture).full_source.copy()
     calls = []
 
@@ -350,7 +350,7 @@ def test_ls8000_uses_its_color_builder_and_cms():
 
 
 def test_optimized_builder_keeps_rendered_pixels_exact():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     settings = EditSettings.from_mapping({
         "curves": {
@@ -369,7 +369,7 @@ def test_optimized_builder_keeps_rendered_pixels_exact():
 
 
 def test_custom_analysis_rectangle_rebuilds_the_nikon_analyzer(monkeypatch):
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     settings = EditSettings.from_mapping({
         "analysis_rect": [0.2, 0.25, 0.8, 0.75],
@@ -389,7 +389,7 @@ def test_custom_analysis_rectangle_rebuilds_the_nikon_analyzer(monkeypatch):
 
 
 def test_reduced_source_keeps_the_same_pixels_for_thumbnail_work():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     full = NikonEditSession(capture)
     reduced = NikonEditSession(capture, source=full.sources["display"])
     settings = EditSettings.from_mapping({"cms": False})
@@ -401,7 +401,7 @@ def test_reduced_source_keeps_the_same_pixels_for_thumbnail_work():
 
 
 def test_straight_precalibration_point_does_not_change_rendered_pixels():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     unchanged = EditSettings.from_mapping({"cms": False})
     with_point = EditSettings.from_mapping({
@@ -416,7 +416,7 @@ def test_straight_precalibration_point_does_not_change_rendered_pixels():
 
 
 def test_prepared_sources_delay_the_full_scan_read():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     full = NikonEditSession(capture)
     expected, _metadata = full.render(EditSettings.from_mapping({"cms": False}), "editor")
     prepared = NikonEditSession(
@@ -441,7 +441,7 @@ def test_prepared_sources_delay_the_full_scan_read():
 
 
 def test_highlight_recovery_is_optional_and_maps_the_extended_range_to_white():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     crop = (0.024386, 0.025848, 0.996541, 0.975418)
     exact, _ = session.render(
@@ -485,7 +485,7 @@ def test_highlight_recovery_is_optional_and_maps_the_extended_range_to_white():
 
 
 def test_parallel_full_cms_keeps_the_known_pixel_result():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     image, metadata = session.render_full_base(
         EditSettings.from_mapping({"cms": True}),
@@ -512,7 +512,7 @@ def test_highlight_white_point_ignores_isolated_dust_and_caps_recovery():
 
 
 def test_highlight_recovery_changes_the_cms_preview_inside_the_real_crop():
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     session = NikonEditSession(capture)
     crop = (0.024386, 0.025848, 0.996541, 0.975418)
 
@@ -549,7 +549,7 @@ def test_preview_sizes_not_asked_for_are_built_when_first_read():
     """Roll analysis opens frames with no preview built (2026-11-03). A size
     built on first read is the same as one built at open, and ``in`` still
     answers for it."""
-    capture = Path(__file__).resolve().parents[1] / "captures/complete-20260902"
+    capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     eager = NikonEditSession(capture)
     lazy = NikonEditSession(capture, preview_qualities=())
     assert lazy._full_source is None and dict.__len__(lazy.sources) == 0
