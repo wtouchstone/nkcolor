@@ -82,19 +82,19 @@ def test_the_grey_path_needs_usable_patches():
 
 def test_the_roll_conversion_carries_the_grey_line():
     base = np.array([5.3, 5.7, 5.6])
-    off = rn.RollConversion(base=base, factors=None)
+    off = rn.RollConversion(base=base)
     path = grey_line.fit_path(_cross_processed())
-    on = rn.RollConversion(base=base, factors=None, grey_line=path)
+    on = rn.RollConversion(base=base, grey_line=path)
     assert off.fingerprint() != on.fingerprint()
     # Without a grey line the fingerprint is unchanged from before it existed
-    assert off.fingerprint() == rn.RollConversion(base=base, factors=None).fingerprint()
+    assert off.fingerprint() == rn.RollConversion(base=base).fingerprint()
 
 
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
 def test_an_edit_session_applies_the_grey_line_to_scan_and_meter():
     base = np.array([5.3, 5.7, 5.6])
     path = grey_line.fit_path(_cross_processed())
-    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, factors=None, grey_line=path))
+    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, grey_line=path))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
     variant = session.light_variant("tungsten")
     assert variant is not None and variant.source_tables is not None and variant.meter_tables is not None
@@ -148,7 +148,7 @@ def test_roll_balance_gives_every_channel_the_same_black_and_keeps_frame_balance
     base = np.array([5.3, 5.7, 5.6])
     path = grey_line.fit_path(_cross_processed(), toe=_population())
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
-        base=base, factors=None, grey_line=path, roll_balance=True))
+        base=base, grey_line=path, roll_balance=True))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
     context = session.light_variant("tungsten").context
     assert context.roll_black is not None and context.frame_balance is True
@@ -163,8 +163,8 @@ def test_roll_balance_gives_every_channel_the_same_black_and_keeps_frame_balance
         black = max(context.roll_black[c], parameters.control_x[c, 0])
         assert parameters.channel_end[c] == pytest.approx(
             interpolate_characteristic(parameters.control_x[c], parameters.control_y[c], black))
-    plain = rn.RollConversion(base=base, factors=None, grey_line=path)
-    assert plain.fingerprint() != rn.RollConversion(base=base, factors=None, grey_line=path, roll_balance=True).fingerprint()
+    plain = rn.RollConversion(base=base, grey_line=path)
+    assert plain.fingerprint() != rn.RollConversion(base=base, grey_line=path, roll_balance=True).fingerprint()
 
 
 def test_with_roll_balance_the_density_axis_starts_at_the_moved_roll_film_base():
@@ -173,7 +173,7 @@ def test_with_roll_balance_the_density_axis_starts_at_the_moved_roll_film_base()
     base = np.array([5.3, 5.7, 5.6])
     path = grey_line.fit_path(_cross_processed(), toe=_population())
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
-        base=base, factors=None, grey_line=path, roll_balance=True))
+        base=base, grey_line=path, roll_balance=True))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
     variant = session.light_variant("tungsten")
     context = session.frame_context
@@ -193,7 +193,7 @@ def test_with_roll_balance_the_density_axis_starts_at_the_moved_roll_film_base()
     assert np.allclose(payload["green"], counts / counts.max())
     # A thinner roll film base puts the same frame further up the axis
     thinner = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
-        base=base - 0.3, factors=None, grey_line=path, roll_balance=True))
+        base=base - 0.3, grey_line=path, roll_balance=True))
     assert thinner.absolute_density_bounds()[0, 0] > session.absolute_density_bounds()[0, 0] + 0.2
 
 
@@ -210,10 +210,10 @@ def test_a_new_roll_conversion_measures_the_highlight_white_point_again():
     # User report, 2026-10-30: highlight recovery looked wrong on chart corrected frames
     base = np.array([5.3, 5.7, 5.6])
     path = grey_line.fit_path(_cross_processed(), toe=_population())
-    on = rn.RollConversion(base=base, factors=None, grey_line=path, roll_balance=True)
+    on = rn.RollConversion(base=base, grey_line=path, roll_balance=True)
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten", "highlight_recovery": True})
     bounds = (0.05, 0.05, 0.95, 0.95)
-    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, factors=None))
+    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base))
     session.render_post_cms(settings, quality="display", recovery_bounds=bounds)
     session.set_roll_conversion(on)
     switched = np.asarray(session.render_post_cms(settings, quality="display", recovery_bounds=bounds)[0])

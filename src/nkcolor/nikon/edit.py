@@ -271,7 +271,6 @@ class LightVariant:
     meter_tables: Optional[np.ndarray]
     source_base: np.ndarray
     base_status: str = "roll"
-    slope_factors: Optional[np.ndarray] = None
 
 
 class NikonEditSession:
@@ -524,7 +523,7 @@ class NikonEditSession:
         return PrecalibrationSettings.from_value(settings).is_identity
 
     def set_roll_conversion(self, conversion: Optional[roll_negative.RollConversion]) -> None:
-        """Replace the roll film base and slope state, and drop converted state."""
+        """Replace the roll film base and grey line, and drop converted state."""
         self.roll_conversion = conversion
         self._light_variants.clear()
         self._absolute_density_bounds.clear()
@@ -559,21 +558,20 @@ class NikonEditSession:
     def light_variant(self, light: str) -> Optional[LightVariant]:
         """Return the converted Nikon state, or None when nothing changes.
 
-        The light conversion, the roll slope match, and the test chart grey
-        line run on the raw negative before every other pre-calibration
-        control, in that order. Film base comes from the roll measurement when
-        it exists, otherwise from this frame's uncropped scan. The meter image
+        The light conversion and the test chart grey line run on the raw
+        negative before every other pre-calibration control, in that order.
+        Film base comes from the roll measurement when it exists, otherwise
+        from this frame's uncropped scan. The meter image
         gets the same conversion in its own exposure coordinate, so Nikon
         builds its tables from it.
         """
         light = light_conversion.normalize_light(light)
         conversion = getattr(self, "roll_conversion", None)
-        factors = None if conversion is None else conversion.factors_for(light)
         path = None if conversion is None else conversion.grey_line
         shift = light_conversion.shift_for(light)
         roll_base = None if conversion is None else np.asarray(conversion.base, dtype=np.float64)
         has_roll_base = roll_base is not None and bool(np.any(np.isfinite(roll_base)))
-        if light == "tungsten" and factors is None and path is None and not has_roll_base:
+        if light == "tungsten" and path is None and not has_roll_base:
             return None
         cached = self._light_variants.get(light)
         if cached is not None:
@@ -588,13 +586,6 @@ class NikonEditSession:
         if np.any(shift != 0.0):
             source_tables = light_conversion.code_lut(source_base, shift)
             meter_tables = light_conversion.code_lut(meter_base, shift)
-        if factors is not None:
-            source_tables = roll_negative.compose_tables(
-                source_tables, roll_negative.slope_lut(source_base, factors)
-            )
-            meter_tables = roll_negative.compose_tables(
-                meter_tables, roll_negative.slope_lut(meter_base, factors)
-            )
         roll_black = None
         if path is not None:
             assets = self.precalibration_builder.assets
@@ -653,7 +644,6 @@ class NikonEditSession:
             meter_tables=meter_tables,
             source_base=source_base,
             base_status=base_status,
-            slope_factors=factors,
         )
         self._light_variants[light] = variant
         return variant
@@ -661,7 +651,7 @@ class NikonEditSession:
     def light_only_source(self, source: np.ndarray, light: str) -> np.ndarray:
         """Apply only the light conversion to raw 16-bit scan pixels.
 
-        The roll slope match and the grey line are left out, so a new grey
+        The grey line is left out, so a new grey
         line is measured from the negative as scanned.
         """
         shift = light_conversion.shift_for(light)
@@ -1247,8 +1237,7 @@ class NikonEditSession:
         """The pixel tables and the reference of the density axis in this light.
 
         The axis shows the negative as the pre-calibration controls see it:
-        after the light conversion, the roll slope match, and the test chart
-        grey line, measured from the same reference the density curves use.
+        after the light conversion and the test chart grey line, measured from the same reference the density curves use.
         """
         variant = self.light_variant(light)
         exposure = np.log10(
