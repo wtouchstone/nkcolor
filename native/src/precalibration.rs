@@ -33,19 +33,46 @@ impl Pixels {
     }
 }
 
+/// Rows of the scan read for each block of `scale_exposures`.
+const SCALE_BLOCK_ROWS: usize = 256;
+
 /// `to_nikon_exposures`: each channel times its factor in float64, rounded
 /// half to even and clipped. `output` is contiguous height * width * 3.
+///
+/// The source is often the scan file mapped into memory, so reading it is
+/// reading the disk. The calling thread copies each block of rows in file
+/// order; only then do the worker threads scale the copy. Until 2026-11-05
+/// the worker threads read rows from far-apart places in the file at once:
+/// on a Windows hard disk each 375 MB scan took about 40 s, and every other
+/// native step waited behind it for the same worker threads.
 pub fn scale_exposures(source: Pixels, factors: [f64; 3], output: &mut [u16]) {
-    let width = source.width;
-    let work = |(row, line): (usize, &mut [u16])| {
-        for column in 0..width {
-            for channel in 0..3 {
-                let value = (source.get(row, column, channel) as f64 * factors[channel]).round_ties_even();
-                line[column * 3 + channel] = value.clamp(0.0, 65535.0) as u16;
-            }
+    let line = source.width * 3;
+    if line == 0 {
+        return;
+    }
+    let scale = |(values, out): (&[u16], &mut [u16])| {
+        for (index, (&value, slot)) in values.iter().zip(out.iter_mut()).enumerate() {
+            let scaled = (value as f64 * factors[index % 3]).round_ties_even();
+            *slot = scaled.clamp(0.0, 65535.0) as u16;
         }
     };
-    parallel::run(|| output.par_chunks_mut(width * 3).enumerate().for_each(work));
+    let mut staged: Vec<u16> = Vec::with_capacity(line * SCALE_BLOCK_ROWS);
+    for (block, lines) in output.chunks_mut(line * SCALE_BLOCK_ROWS).enumerate() {
+        let first = block * SCALE_BLOCK_ROWS;
+        staged.clear();
+        for row in first..first + lines.len() / line {
+            for column in 0..source.width {
+                for channel in 0..3 {
+                    staged.push(source.get(row, column, channel));
+                }
+            }
+        }
+        if parallel::should_parallel(staged.len()) {
+            parallel::run(|| staged.par_chunks(line).zip(lines.par_chunks_mut(line)).for_each(scale));
+        } else {
+            staged.chunks(line).zip(lines.chunks_mut(line)).for_each(scale);
+        }
+    }
 }
 
 /// The pre-calibration controls for one render.

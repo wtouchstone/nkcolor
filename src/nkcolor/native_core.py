@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 from functools import lru_cache
+import mmap
 import os
 from pathlib import Path
 import sys
@@ -24,6 +25,30 @@ _I32_POINTER = ctypes.POINTER(ctypes.c_int32)
 _USIZE_POINTER = ctypes.POINTER(ctypes.c_size_t)
 _F64_POINTER = ctypes.POINTER(ctypes.c_double)
 _F32_POINTER = ctypes.POINTER(ctypes.c_float)
+
+
+def _file_backed(value: object) -> bool:
+    """True when ``value`` is, or is a view of, a file mapped into memory."""
+    while value is not None:
+        if isinstance(value, (np.memmap, mmap.mmap)):
+            return True
+        value = getattr(value, "base", None)
+    return False
+
+
+def _in_memory(image: np.ndarray) -> np.ndarray:
+    """``image`` as a C-contiguous uint16 array in memory.
+
+    The native steps split their rows over worker threads. On a scan file
+    mapped into memory those threads read the disk at far-apart places at
+    once: on a Windows hard disk each 375 MB scan took about 40 s, and every
+    other native step waited behind it (performance trace, 2026-11-05). So a
+    mapped image is first copied here, on one thread, in file order.
+    """
+    value = np.asarray(image)
+    if _file_backed(value):
+        return np.array(value, dtype=np.uint16, order="C", copy=True)
+    return np.ascontiguousarray(value, dtype=np.uint16)
 
 
 def _library_path() -> Optional[Path]:
@@ -236,7 +261,7 @@ class NativeCore:
         return value.ctypes.data_as(_U16_POINTER)
 
     def block_average(self, image: np.ndarray, step: int) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         height, width = source.shape[:2]
         output = np.empty((height // step, width // step, 3), dtype=np.uint16)
         status = self.library.nkcolor_block_average_rgb16(
@@ -251,7 +276,7 @@ class NativeCore:
         return output
 
     def rgb16_lut(self, image: np.ndarray, tables: np.ndarray) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         lookup = np.ascontiguousarray(tables, dtype=np.uint16)
         if lookup.ndim != 2 or lookup.shape[0] != 3:
             raise ValueError("RGB lookup tables must have shape 3 by N")
@@ -268,12 +293,18 @@ class NativeCore:
         return output
 
     @staticmethod
-    def _scan_view(image: np.ndarray):
+    def _scan_view(image: np.ndarray, *, in_memory: bool = True):
         """A uint16 H by W by C (C >= 3) array whose samples the library can
-        step through, and its row and pixel strides in samples."""
+        step through, and its row and pixel strides in samples.
+
+        A mapped scan file is copied into memory in file order first
+        (``_in_memory``), unless the step reads it in file order itself.
+        """
         view = np.asarray(image)
         if view.dtype != np.uint16 or view.ndim != 3 or view.shape[2] < 3:
             raise TypeError("the scan must be an H by W by 3 or 4 uint16 image")
+        if in_memory and _file_backed(view):
+            view = np.array(view, order="C", copy=True)
         strides = view.strides
         if strides[2] != 2 or strides[0] <= 0 or strides[1] <= 0 or strides[0] % 2 or strides[1] % 2:
             view = np.ascontiguousarray(view)
@@ -374,7 +405,8 @@ class NativeCore:
     def scale_exposures(self, rgb: np.ndarray, factors) -> np.ndarray:
         """``capture.to_nikon_exposures`` for an H by W by 3 (or a 3-channel
         view of 4) uint16 scan."""
-        view, row_stride, pixel_stride = self._scan_view(rgb)
+        # The library reads the scan in file order itself (2026-11-05)
+        view, row_stride, pixel_stride = self._scan_view(rgb, in_memory=False)
         scale = np.ascontiguousarray(factors, dtype=np.float64).reshape(3)
         output = np.empty(view.shape[:2] + (3,), dtype=np.uint16)
         status = self.library.nkcolor_scale_exposures_rgb16(
@@ -453,7 +485,7 @@ class NativeCore:
     def corrected_codes(self, source: np.ndarray, correction, source_scale, exposure_ratio,
                         native_max: int) -> np.ndarray:
         arguments, _keep = correction
-        codes = np.ascontiguousarray(source, dtype=np.uint16)
+        codes = _in_memory(source)
         ratio = np.ascontiguousarray(exposure_ratio, dtype=np.float32).reshape(3)
         output = np.empty_like(codes)
         status = self.library.nkcolor_corrected_codes_rgb16(
@@ -477,7 +509,7 @@ class NativeCore:
         return bytes(buffer[:length]).decode("utf-8", errors="replace")
 
     def gpu_rgb16_lut(self, image: np.ndarray, tables: np.ndarray) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         lookup = np.ascontiguousarray(tables, dtype=np.uint16)
         if lookup.ndim != 2 or lookup.shape[0] != 3:
             raise ValueError("RGB lookup tables must have shape 3 by N")
@@ -494,7 +526,7 @@ class NativeCore:
         return output
 
     def gpu_rgb16_to_rgb8(self, image: np.ndarray) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         output = np.empty(source.shape, dtype=np.uint8)
         status = self.library.nkcolor_gpu_rgb16_to_rgb8(
             self._u16_pointer(source),
@@ -546,7 +578,7 @@ class NativeCore:
         tables: np.ndarray,
         grade_offsets: Optional[np.ndarray],
     ) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         lookup = np.ascontiguousarray(tables, dtype=np.uint16).reshape(3, 65_536)
         grades = None
         grade_pointer = _I32_POINTER()
@@ -566,7 +598,7 @@ class NativeCore:
         return output
 
     def rgb16_to_rgb8(self, image: np.ndarray) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         output = np.empty(source.shape, dtype=np.uint8)
         status = self.library.nkcolor_rgb16_to_rgb8(
             self._u16_pointer(source),
@@ -584,7 +616,7 @@ class NativeCore:
         ratios: np.ndarray,
         native_max: int,
     ) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         ratios = np.ascontiguousarray(ratios, dtype=np.float32).reshape(3)
         output = np.empty_like(source)
         status = self.library.nkcolor_scale_scan_codes(
@@ -643,7 +675,7 @@ class NativeCore:
         densities: np.ndarray,
         variant_id: int = 0,
     ) -> np.ndarray:
-        source = np.ascontiguousarray(image, dtype=np.uint16)
+        source = _in_memory(image)
         height, width = source.shape[:2]
         rectangle = np.ascontiguousarray(rect, dtype=np.uintp).reshape(4)
         exposure = np.ascontiguousarray(exposure, dtype=np.float64).reshape(3)

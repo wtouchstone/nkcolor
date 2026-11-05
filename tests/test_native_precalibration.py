@@ -99,3 +99,35 @@ def test_meter_reference_and_span_match_python(native, monkeypatch):
     for value, reference in zip(found, expected):
         assert value.dtype == reference.dtype == np.float32
         assert np.array_equal(value, reference)
+
+
+def test_exposure_scale_reads_a_mapped_scan_in_blocks_and_matches_python(native, monkeypatch, tmp_path):
+    """Performance trace, 2026-11-05: the library reads a mapped scan block by
+    block in file order. Blocks of 256 rows, each large enough for the worker
+    threads, and a short last block give the same values as Python."""
+    import tifffile
+
+    rng = np.random.default_rng(11)
+    stored = rng.integers(0, 65536, (600, 1400, 4), dtype=np.uint16)
+    tifffile.imwrite(tmp_path / "scan.tiff", stored, photometric="rgb", extrasamples=["unspecified"])
+    mapped = tifffile.memmap(tmp_path / "scan.tiff", mode="r")[..., :3]
+    manifest = {"scan": {}}
+    factors = np.array([1.37, 0.81, 1.0])
+    monkeypatch.setattr(capture, "nikon_exposure_scale", lambda _manifest: factors)
+    found = capture.to_nikon_exposures(mapped, manifest)
+    monkeypatch.setattr(capture, "get_native_core", lambda: None)
+    assert np.array_equal(found, capture.to_nikon_exposures(stored[..., :3], manifest))
+
+
+def test_a_mapped_image_is_copied_into_memory_in_order(tmp_path):
+    from nkcolor import native_core
+
+    path = tmp_path / "image.npy"
+    np.save(path, np.arange(2 * 5 * 4, dtype=np.uint16).reshape(2, 5, 4))
+    mapped = np.load(path, mmap_mode="r")
+    assert native_core._file_backed(mapped[..., :3]) and not native_core._file_backed(np.asarray(mapped[..., :3]).copy())
+    copied = native_core._in_memory(mapped[..., :3])
+    assert not native_core._file_backed(copied) and copied.flags.c_contiguous
+    assert np.array_equal(copied, mapped[..., :3])
+    plain = np.zeros((2, 2, 3), np.uint16)
+    assert native_core._in_memory(plain) is plain
