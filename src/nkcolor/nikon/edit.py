@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import os
+import threading
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
@@ -25,7 +26,7 @@ from nkcolor.image import (
     normalize_curve,
     rgb16_to_rgb8,
 )
-from nkcolor.native_core import get_native_core
+from nkcolor.native_core import file_backed, get_native_core
 
 from nkcolor.capture import CaptureBundle, to_nikon_exposures
 from . import builder
@@ -57,6 +58,11 @@ _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
 from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, correct_linear
 from .profiles import CHANNELS, FS16
+
+#: One read of a scan file from disk at a time (performance trace,
+#: 2026-11-05): several thumbnails read different scans at once and the
+#: disk moved between the files. A file already in memory reads at once.
+_DISK_READS = threading.Lock()
 
 
 class _PreviewSources(dict):
@@ -461,8 +467,19 @@ class NikonEditSession:
 
         The optional raw transform runs first, on the stored values. The scan is
         then put at Nikon Scan's exposures (the LS-8000 scans each channel at
-        its own film base), then the optional source transform runs.
+        its own film base), then the optional source transform runs. Pixels
+        mapped from the scan file are read from disk under ``_DISK_READS``.
         """
+        if file_backed(rgb):
+            with _DISK_READS:
+                if self._raw_transform is not None:
+                    rgb = np.array(rgb, order="C")
+                else:
+                    # A scan at Nikon's exposures comes back unchanged and
+                    # stays mapped: its pages are read when a step needs them
+                    rgb = to_nikon_exposures(rgb, self.bundle.manifest)
+            if self._raw_transform is None:
+                return rgb if self._source_transform is None else self._source_transform(rgb)
         if self._raw_transform is not None:
             rgb = self._raw_transform(np.asarray(rgb))
         rgb = to_nikon_exposures(rgb, self.bundle.manifest)

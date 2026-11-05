@@ -125,9 +125,9 @@ def test_a_mapped_image_is_copied_into_memory_in_order(tmp_path):
     path = tmp_path / "image.npy"
     np.save(path, np.arange(2 * 5 * 4, dtype=np.uint16).reshape(2, 5, 4))
     mapped = np.load(path, mmap_mode="r")
-    assert native_core._file_backed(mapped[..., :3]) and not native_core._file_backed(np.asarray(mapped[..., :3]).copy())
+    assert native_core.file_backed(mapped[..., :3]) and not native_core.file_backed(np.asarray(mapped[..., :3]).copy())
     copied = native_core._in_memory(mapped[..., :3])
-    assert not native_core._file_backed(copied) and copied.flags.c_contiguous
+    assert not native_core.file_backed(copied) and copied.flags.c_contiguous
     assert np.array_equal(copied, mapped[..., :3])
     plain = np.zeros((2, 2, 3), np.uint16)
     assert native_core._in_memory(plain) is plain

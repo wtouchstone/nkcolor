@@ -27,7 +27,7 @@ _F64_POINTER = ctypes.POINTER(ctypes.c_double)
 _F32_POINTER = ctypes.POINTER(ctypes.c_float)
 
 
-def _file_backed(value: object) -> bool:
+def file_backed(value: object) -> bool:
     """True when ``value`` is, or is a view of, a file mapped into memory."""
     while value is not None:
         if isinstance(value, (np.memmap, mmap.mmap)):
@@ -46,7 +46,7 @@ def _in_memory(image: np.ndarray) -> np.ndarray:
     mapped image is first copied here, on one thread, in file order.
     """
     value = np.asarray(image)
-    if _file_backed(value):
+    if file_backed(value):
         return np.array(value, dtype=np.uint16, order="C", copy=True)
     return np.ascontiguousarray(value, dtype=np.uint16)
 
@@ -303,7 +303,7 @@ class NativeCore:
         view = np.asarray(image)
         if view.dtype != np.uint16 or view.ndim != 3 or view.shape[2] < 3:
             raise TypeError("the scan must be an H by W by 3 or 4 uint16 image")
-        if in_memory and _file_backed(view):
+        if in_memory and file_backed(view):
             view = np.array(view, order="C", copy=True)
         strides = view.strides
         if strides[2] != 2 or strides[0] <= 0 or strides[1] <= 0 or strides[0] % 2 or strides[1] % 2:
