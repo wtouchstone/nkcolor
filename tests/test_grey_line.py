@@ -96,14 +96,13 @@ def test_an_edit_session_applies_the_grey_line_to_scan_and_meter():
     path = grey_line.fit_path(_cross_processed())
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, grey_line=path))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
-    variant = session.light_variant("tungsten")
+    variant = session.light_variant()
     assert variant is not None and variant.source_tables is not None and variant.meter_tables is not None
     raw = session.frame_context.meter_pixels
     assert np.all(variant.context.meter_pixels <= raw)
     source = np.asarray(session.sources["display"])[..., :3]
     assert np.all(session.light_source(source, settings) <= source)
     # The light-only measurement leaves the grey line out
-    assert np.array_equal(session.light_only_source(source, "tungsten"), source)
 
 
 def _population():
@@ -150,7 +149,7 @@ def test_roll_balance_gives_every_channel_the_same_black_and_keeps_frame_balance
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
         base=base, grey_line=path, roll_balance=True))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
-    context = session.light_variant("tungsten").context
+    context = session.light_variant().context
     assert context.roll_black is not None and context.frame_balance is True
     parameters = session.precalibration_model(settings).parameters
     master = session.precalibration_builder.assets.master
@@ -175,18 +174,18 @@ def test_with_roll_balance_the_density_axis_starts_at_the_moved_roll_film_base()
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(
         base=base, grey_line=path, roll_balance=True))
     settings = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
-    variant = session.light_variant("tungsten")
+    variant = session.light_variant()
     context = session.frame_context
     exposure = np.log10(np.maximum(context.captured_exposures, 1.0) / np.maximum(context.meter_exposures, 1.0))
     startup = np.log10(np.maximum(context.captured_exposures, 1.0) / np.maximum(context.startup_exposures, 1.0))
     moved = grey_line.moves(path, MASTER, TEMPLATES, variant.source_base + startup)[2][:, 0]
-    tables, reference = session.density_view("tungsten")
+    tables, reference = session.density_view()
     # Zero on the axis is the roll's film base after the correction, in every frame
     assert np.allclose(reference, variant.source_base + moved, atol=1e-3)
     assert np.allclose(variant.context.reference - exposure, reference, atol=1e-5)
     # The histogram counts the corrected pixels on that axis
     bounds = np.array([[-0.2, 2.5]] * 3, dtype=np.float32)
-    payload = session.histograms(bins=32, density_bounds=bounds, light="tungsten")
+    payload = session.histograms(bins=32, density_bounds=bounds)
     corrected = session.light_source(np.asarray(session.sources["display"]), settings)
     density = -np.log10(np.clip(corrected.astype(np.float32) / 65535, 1.0 / session.native_max, 1.0)) - reference
     counts, _ = np.histogram(density[..., 1], bins=32, range=(-0.2, 2.5))
@@ -199,7 +198,7 @@ def test_with_roll_balance_the_density_axis_starts_at_the_moved_roll_film_base()
 
 def test_without_the_grey_line_the_density_axis_is_unchanged():
     session = NikonEditSession(CAPTURE)
-    tables, reference = session.density_view("tungsten")
+    tables, reference = session.density_view()
     context = session.frame_context
     exposure = np.log10(np.maximum(context.captured_exposures, 1.0) / np.maximum(context.meter_exposures, 1.0))
     assert tables is None

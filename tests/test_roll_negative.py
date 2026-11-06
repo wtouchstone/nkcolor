@@ -120,7 +120,7 @@ def test_session_with_roll_base_is_byte_identical():
         roll_session.precalibration_model(settings).tables,
     )
     # The roll base only moves the density axis: no pixel changes
-    variant = roll_session.light_variant("tungsten")
+    variant = roll_session.light_variant()
     assert variant.source_tables is None and variant.meter_tables is None
     assert np.array_equal(variant.context.meter_pixels, roll_session.frame_context.meter_pixels)
 
@@ -133,9 +133,9 @@ def test_with_a_roll_base_the_density_axis_starts_at_the_film_base():
     session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base))
     context = session.frame_context
     meter = np.maximum(np.asarray(context.meter_exposures, dtype=np.float64), 1.0)
-    variant = session.light_variant("tungsten")
+    variant = session.light_variant()
     assert np.allclose(variant.context.reference, base - np.log10(meter), atol=1e-3)
-    tables, reference = session.density_view("tungsten")
+    tables, reference = session.density_view()
     captured = np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
     assert tables is None
     assert np.allclose(reference, base - np.log10(captured), atol=1e-3)
@@ -163,7 +163,7 @@ def test_500t_frame_002_failed_finder_is_not_used():
     """Regression: on frame 002 the finder selects scene content.
 
     The sunlight conversion used that reading without a check. The roll base
-    must come from frames 000 and 001 only, and the session must slide from it.
+    must come from frames 000 and 001 only, and the session must use it.
     """
     import tifffile
     from nkcolor.capture import CaptureBundle
@@ -185,6 +185,6 @@ def test_500t_frame_002_failed_finder_is_not_used():
         ROLL_500T / "ETRSi Vision3 500T Cannon Beach(002).tiff", verify=False,
         roll_conversion=rn.RollConversion(base=base),
     )
-    variant = session.light_variant("sunlight")
+    variant = session.light_variant()
     assert variant.base_status == "roll"
     assert np.allclose(variant.source_base, base - np.log10(exposures[2]))

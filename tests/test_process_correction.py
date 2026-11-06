@@ -1,0 +1,116 @@
+"""Film process correction: film base, slopes and light (user direction, 2026-11-05)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from nkcolor.nikon import assets, builder, grey_line, process_correction as pc
+from nkcolor.nikon import roll_negative as rn
+from nkcolor.nikon.edit import EditSettings, NikonEditSession
+
+CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
+MASTER, TEMPLATES = builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")
+CURVES = grey_line.NikonCurves(MASTER, TEMPLATES)
+# An ECN-2 film base: denser than Nikon's assumed C-41 base, most in blue
+ECN2_BASE = builder.DEFAULT_DENSITIES + np.array([0.25, 0.21, 0.55])
+
+
+def _readings(correction, base, above):
+    grid, moved, _lift = pc.moves(correction, MASTER, TEMPLATES, base)
+    return np.stack([CURVES.exposure(c, np.interp(above, grid, moved[c]) + base[c]) for c in range(3)])
+
+
+def test_film_settings_select_the_steps():
+    plain = pc.for_frame("c41", False, "daylight", "daylight")
+    assert not plain.active
+    assert pc.for_frame("c41", False, "daylight", None) == plain
+    developed = pc.for_frame("c41", True, "daylight", "daylight")
+    assert developed.film_base and developed.factors == (1.0, 1.0, 1.0)
+    ecn2 = pc.for_frame("ecn2", False, "tungsten", "tungsten")
+    assert ecn2.film_base and ecn2.factors == pc.ECN2_SLOPE_FACTORS and ecn2.shift == (0.0, 0.0, 0.0)
+    # Daylight on tungsten film: red up, blue down in Nikon's reading
+    assert pc.for_frame("ecn2", False, "tungsten", "daylight").shift == pc.DAYLIGHT_ON_TUNGSTEN
+    assert pc.for_frame("c41", False, "daylight", "tungsten").shift == pc.TUNGSTEN_ON_DAYLIGHT
+    with pytest.raises(ValueError):
+        pc.for_frame("e6", False, "daylight", None)
+    with pytest.raises(ValueError):
+        pc.for_frame("c41", False, "shade", None)
+
+
+def test_the_film_base_lands_on_the_line_and_keeps_the_film_slopes():
+    correction = pc.ProcessCorrection(film_base=True)
+    readings = _readings(correction, ECN2_BASE, np.array([0.0]))
+    # The film base reads one exposure in all three channels
+    assert np.allclose(readings[:, 0], readings[1, 0], atol=1e-6)
+    grid, moved, lift = pc.moves(correction, MASTER, TEMPLATES, ECN2_BASE)
+    # Each channel keeps the film's density above its base: one offset per channel
+    # Nikon's curves are stored in steps: within 1e-3 of straight
+    assert np.allclose(moved - moved[:, :1], grid, atol=1e-3)
+    assert lift > 0.0
+
+
+def test_the_slope_factors_stretch_density_above_the_base():
+    correction = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS)
+    grid, moved, _lift = pc.moves(correction, MASTER, TEMPLATES, ECN2_BASE)
+    for c in range(3):
+        assert np.allclose(moved[c] - moved[c, 0], pc.ECN2_SLOPE_FACTORS[c] * grid, atol=1e-3)
+
+
+def test_the_light_shift_is_a_gain_above_the_film_base():
+    base_only = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS)
+    shifted = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS, shift=pc.DAYLIGHT_ON_TUNGSTEN)
+    above = np.array([0.0, 2.0])
+    before = _readings(base_only, ECN2_BASE, above)
+    after = _readings(shifted, ECN2_BASE, above)
+    # Film base stays put relative to green; far above it the shift is constant
+    assert np.allclose((after - after[1])[:, 0], (before - before[1])[:, 0], atol=1e-6)
+    gap = (after - after[1])[:, 1] - (before - before[1])[:, 1]
+    assert gap[0] == pytest.approx(pc.DAYLIGHT_ON_TUNGSTEN[0], abs=0.02)
+    assert gap[2] == pytest.approx(pc.DAYLIGHT_ON_TUNGSTEN[2], abs=0.02)
+
+
+def test_no_code_gets_thinner_so_none_clips():
+    correction = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS, shift=pc.DAYLIGHT_ON_TUNGSTEN)
+    tables = pc.tables(correction, MASTER, TEMPLATES, np.array([0.003, 0.05, 0.1]), ECN2_BASE)
+    codes = np.arange(65536)
+    assert np.all(tables <= codes)
+    assert tables[:, 0].tolist() == [0, 0, 0]
+    assert np.all(np.diff(tables.astype(np.int64), axis=1) >= 0)
+
+
+def test_the_roll_conversion_fingerprint_follows_the_correction():
+    base = np.array([5.3, 5.7, 5.6])
+    plain = rn.RollConversion(base=base)
+    # An inactive correction changes nothing, so saved caches keep their keys
+    assert rn.RollConversion(base=base, process=pc.ProcessCorrection()).fingerprint() == plain.fingerprint()
+    ecn2 = rn.RollConversion(base=base, process=pc.for_frame("ecn2", False, "tungsten", "tungsten"))
+    daylight = rn.RollConversion(base=base, process=pc.for_frame("ecn2", False, "tungsten", "daylight"))
+    assert len({plain.fingerprint(), ecn2.fingerprint(), daylight.fingerprint()}) == 3
+
+
+@pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
+def test_an_edit_session_applies_the_correction_to_scan_and_meter():
+    base = np.array([5.3, 5.7, 5.6])
+    correction = pc.for_frame("ecn2", False, "tungsten", "daylight")
+    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, process=correction))
+    variant = session.light_variant()
+    assert variant.source_tables is not None and variant.meter_tables is not None
+    assert variant.context.roll_black is not None
+    plain = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base))
+    settings = EditSettings.from_mapping({"cms": False})
+    assert not np.array_equal(
+        session.precalibration_model(settings).tables, plain.precalibration_model(settings).tables
+    )
+    # The grey line, when on, replaces the correction
+    path = grey_line.fit_path(np.column_stack((np.linspace(0.6, 1.6, 6),) * 3))
+    with_line = NikonEditSession(
+        CAPTURE, roll_conversion=rn.RollConversion(base=base, grey_line=path, process=correction)
+    )
+    expected = grey_line.tables(
+        path, with_line.precalibration_builder.assets.master, with_line.precalibration_builder.assets.templates,
+        with_line.light_variant().source_base, with_line.builder_film_base(),
+    )
+    assert np.array_equal(with_line.light_variant().source_tables, expected)

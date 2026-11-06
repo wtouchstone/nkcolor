@@ -29,8 +29,6 @@ def test_light_state_is_validated():
     assert lc.normalize_light(" Sunlight ") == "sunlight"
     with pytest.raises(ValueError):
         lc.normalize_light("overcast")
-    with pytest.raises(ValueError):
-        EditSettings.from_mapping({"light": "shade"})
 
 
 def test_film_base_and_thinner_codes_stay_fixed():
@@ -86,30 +84,13 @@ def test_film_base_finder_reads_the_unexposed_strip():
 
 
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the 2026-09-02 capture is not present")
-def test_session_tungsten_state_is_byte_identical():
+def test_an_older_saved_light_is_ignored():
+    """The virtual 85 is removed (2026-11-05): the roll's film settings and
+    each frame's light replace it. An older saved edit's light changes nothing."""
     session = NikonEditSession(CAPTURE)
     plain = EditSettings.from_mapping({"cms": False})
-    tungsten = EditSettings.from_mapping({"cms": False, "light": "tungsten"})
-    first, _ = session.render(plain, "display")
-    second, _ = session.render(tungsten, "display")
-    assert hashlib.sha256(first.tobytes()).digest() == hashlib.sha256(second.tobytes()).digest()
-    assert np.array_equal(
-        session.precalibration_model(plain).tables,
-        session.precalibration_model(tungsten).tables,
-    )
-    assert session.light_variant("tungsten") is None
-
-
-@pytest.mark.skipif(not CAPTURE.exists(), reason="the 2026-09-02 capture is not present")
-def test_session_sunlight_converts_the_meter_before_the_builder():
-    session = NikonEditSession(CAPTURE)
     sunlight = EditSettings.from_mapping({"cms": False, "light": "sunlight"})
-    variant = session.light_variant("sunlight")
-    assert not np.array_equal(variant.context.meter_pixels, session.frame_context.meter_pixels)
-    expected = lc.apply_lut(session.frame_context.meter_pixels, variant.meter_tables)
-    assert np.array_equal(variant.context.meter_pixels, expected)
-    model = session.precalibration_model(sunlight)
-    plain = session.precalibration_model(EditSettings.from_mapping({"cms": False}))
-    assert not np.array_equal(model.tables, plain.tables)
-    image, _ = session.render(sunlight, "display")
-    assert image.shape == session.render(EditSettings.from_mapping({"cms": False}), "display")[0].shape
+    first, _ = session.render(plain, "display")
+    second, _ = session.render(sunlight, "display")
+    assert hashlib.sha256(first.tobytes()).digest() == hashlib.sha256(second.tobytes()).digest()
+    assert session.light_variant() is None

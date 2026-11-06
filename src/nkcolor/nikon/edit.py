@@ -50,6 +50,7 @@ from .inversion import NikonRenderer
 from .lookup import apply_rgb_tables_python
 from . import grey_line as grey_line_module
 from . import light_conversion
+from . import process_correction
 from . import roll_negative
 
 # Aliases for callers that used the previous private location. The
@@ -175,7 +176,6 @@ class EditSettings:
     highlight_recovery: bool = False
     enhancement: EnhancementSettings = EnhancementSettings()
     infrared_dust: str = "off"
-    light: str = "tungsten"
     # The builder's red and blue balance shifts when the user turns Nikon's
     # colour balance off (user request, 2026-11-02). None runs Nikon's own.
     inversion_balance: Optional[Tuple[float, float]] = None
@@ -220,7 +220,9 @@ class EditSettings:
         infrared_dust = str(data.get("infrared_dust", "off")).strip().lower()
         if infrared_dust not in ("off", "normal", "fine"):
             raise ValueError("infrared dust removal must be off, normal, or fine")
-        light = light_conversion.normalize_light(data.get("light", "tungsten"))
+        # "light" in older saved edits selected the removed virtual 85; it is
+        # ignored (2026-11-05: the roll's film settings and each frame's light
+        # replace it).
         inversion_balance = _inversion_balance(data.get("inversion_balance"))
         return cls(
             curves=curves,
@@ -231,7 +233,6 @@ class EditSettings:
             highlight_recovery=bool(data.get("highlight_recovery", False)),
             enhancement=EnhancementSettings.from_mapping(data.get("enhancement")),
             infrared_dust=infrared_dust,
-            light=light,
             inversion_balance=inversion_balance,
         )
 
@@ -334,7 +335,7 @@ class NikonEditSession:
         self._prepared_density_bounds = None if density_bounds is None else np.asarray(
             density_bounds, dtype=np.float32
         ).reshape(3, 2)
-        self._absolute_density_bounds: Dict[str, np.ndarray] = {}
+        self._absolute_density_bounds: Optional[np.ndarray] = None
         raw_shape = tuple(int(value) for value in scan.get("shape", ()))
         if len(raw_shape) == 3 and raw_shape[2] >= 3:
             raw_shape = (*raw_shape[:2], 3)
@@ -420,7 +421,7 @@ class NikonEditSession:
         self.cms_supported = context.cms_supported
         self.build_cache = self.precalibration_builder.cache
         self.highlight_recovery_cache = NikonBuildCache(capacity=4)
-        self._light_variants: Dict[str, LightVariant] = {}
+        self._light_variant: Optional[LightVariant] = None
 
     @property
     def meter_linear(self) -> np.ndarray:
@@ -542,8 +543,8 @@ class NikonEditSession:
     def set_roll_conversion(self, conversion: Optional[roll_negative.RollConversion]) -> None:
         """Replace the roll film base and grey line, and drop converted state."""
         self.roll_conversion = conversion
-        self._light_variants.clear()
-        self._absolute_density_bounds.clear()
+        self._light_variant = None
+        self._absolute_density_bounds = None
         # The highlight white point is measured on the converted pixels
         self.highlight_recovery_cache = NikonBuildCache(capacity=4)
 
@@ -572,27 +573,29 @@ class NikonEditSession:
         merged = np.where(np.isfinite(roll_base), roll_base - np.log10(exposures), frame_base)
         return merged, f"roll with frame fallback ({reading.reason})"
 
-    def light_variant(self, light: str) -> Optional[LightVariant]:
+    def light_variant(self) -> Optional[LightVariant]:
         """Return the converted Nikon state, or None when nothing changes.
 
-        The light conversion and the test chart grey line run on the raw
-        negative before every other pre-calibration control, in that order.
-        Film base comes from the roll measurement when it exists, otherwise
-        from this frame's uncropped scan. The meter image
-        gets the same conversion in its own exposure coordinate, so Nikon
-        builds its tables from it.
+        The roll conversion runs on the raw negative before every other
+        pre-calibration control: the test chart grey line when it is on,
+        otherwise the frame's film process correction (film base, slopes and
+        light, ``process_correction``; 2026-11-05, it replaced the virtual
+        85). Film base comes from the roll measurement when it exists,
+        otherwise from this frame's uncropped scan. The meter image gets the
+        same conversion in its own exposure coordinate, so Nikon builds its
+        tables from it.
         """
-        light = light_conversion.normalize_light(light)
         conversion = getattr(self, "roll_conversion", None)
         path = None if conversion is None else conversion.grey_line
-        shift = light_conversion.shift_for(light)
+        process = None if conversion is None or path is not None else conversion.process
+        if process is not None and not process.active:
+            process = None
         roll_base = None if conversion is None else np.asarray(conversion.base, dtype=np.float64)
         has_roll_base = roll_base is not None and bool(np.any(np.isfinite(roll_base)))
-        if light == "tungsten" and path is None and not has_roll_base:
+        if path is None and process is None and not has_roll_base:
             return None
-        cached = self._light_variants.get(light)
-        if cached is not None:
-            return cached
+        if self._light_variant is not None:
+            return self._light_variant
         context = self.frame_context
         source_base, base_status = self._film_base_density()
         meter_base = source_base + np.log10(
@@ -600,27 +603,37 @@ class NikonEditSession:
             / np.maximum(np.asarray(context.meter_exposures, dtype=np.float64), 1.0)
         )
         source_tables = meter_tables = None
-        if np.any(shift != 0.0):
-            source_tables = light_conversion.code_lut(source_base, shift)
-            meter_tables = light_conversion.code_lut(meter_base, shift)
         roll_black = None
-        if path is not None:
+        if path is not None or process is not None:
             assets = self.precalibration_builder.assets
             # The film base in the builder's density scale: start-up exposure
             builder_base = source_base + np.log10(
                 np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
                 / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
             )
-            source_tables = roll_negative.compose_tables(source_tables, grey_line_module.tables(
+        if path is not None:
+            source_tables = grey_line_module.tables(
                 path, assets.master, assets.templates, source_base, builder_base
-            ))
-            meter_tables = roll_negative.compose_tables(meter_tables, grey_line_module.tables(
+            )
+            meter_tables = grey_line_module.tables(
                 path, assets.master, assets.templates, meter_base, builder_base
-            ))
+            )
             if conversion.roll_balance:
                 # The moved film base sits on Nikon's grey line: one exposure in all channels
                 moved = grey_line_module.moves(path, assets.master, assets.templates, builder_base)[2]
                 roll_black = tuple(float(v) for v in builder_base + moved[:, 0])
+        elif process is not None:
+            source_tables = process_correction.tables(
+                process, assets.master, assets.templates, source_base, builder_base
+            )
+            meter_tables = process_correction.tables(
+                process, assets.master, assets.templates, meter_base, builder_base
+            )
+            if process.film_base:
+                # Every frame shares the roll film base, on Nikon's grey line, as its black
+                roll_black = process_correction.black_point(
+                    process, assets.master, assets.templates, builder_base
+                )
         meter = context.meter_pixels if meter_tables is None else light_conversion.apply_lut(
             context.meter_pixels, meter_tables
         )
@@ -633,7 +646,7 @@ class NikonEditSession:
             # (user report, 2026-10-30: a frame 1.87 EV over showed the same
             # black and white points as the 0 EV frame).
             reference = _converted_density(meter_base, meter_tables)
-        key_parts = (context.key, "light", light)
+        key_parts = (context.key, "converted")
         if conversion is not None:
             key_parts += ("roll", conversion.fingerprint())
         converted = replace(
@@ -662,20 +675,8 @@ class NikonEditSession:
             source_base=source_base,
             base_status=base_status,
         )
-        self._light_variants[light] = variant
+        self._light_variant = variant
         return variant
-
-    def light_only_source(self, source: np.ndarray, light: str) -> np.ndarray:
-        """Apply only the light conversion to raw 16-bit scan pixels.
-
-        The grey line is left out, so a new grey
-        line is measured from the negative as scanned.
-        """
-        shift = light_conversion.shift_for(light)
-        if not np.any(shift != 0.0):
-            return source
-        source_base, _status = self._film_base_density()
-        return light_conversion.apply_lut(source, light_conversion.code_lut(source_base, shift))
 
     def builder_film_base(self) -> np.ndarray:
         """The film base in the builder's density scale (start-up exposure)."""
@@ -688,18 +689,18 @@ class NikonEditSession:
 
     def light_source(self, source: np.ndarray, settings: EditSettings) -> np.ndarray:
         """Apply the light conversion to raw 16-bit scan pixels."""
-        variant = self.light_variant(settings.light)
+        variant = self.light_variant()
         if variant is None or variant.source_tables is None:
             return source
         return light_conversion.apply_lut(source, variant.source_tables)
 
     def renderer_for(self, settings: EditSettings) -> NikonRenderer:
-        variant = self.light_variant(settings.light)
+        variant = self.light_variant()
         return self.nikon_renderer if variant is None else variant.renderer
 
     def precalibration_model(self, settings: EditSettings):
         """Build Nikon's tables for these settings, including the light state."""
-        variant = self.light_variant(settings.light)
+        variant = self.light_variant()
         builder_ = self.precalibration_builder if variant is None else variant.builder
         return builder_.build(settings)
 
@@ -751,7 +752,7 @@ class NikonEditSession:
         bits: int,
         exposure: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        variant = self.light_variant(settings.light)
+        variant = self.light_variant()
         return correct_linear(
             linear,
             PrecalibrationSettings.from_value(settings),
@@ -849,7 +850,6 @@ class NikonEditSession:
                 settings.inversion_balance,
             ),
             settings.infrared_dust,
-            settings.light,
             normalized_bounds,
         )
         value, _cached = self.highlight_recovery_cache.get_or_build(
@@ -1250,13 +1250,14 @@ class NikonEditSession:
             render_ms=(perf_counter() - started) * 1000.0,
         )
 
-    def density_view(self, light: str) -> Tuple[Optional[np.ndarray], np.ndarray]:
-        """The pixel tables and the reference of the density axis in this light.
+    def density_view(self) -> Tuple[Optional[np.ndarray], np.ndarray]:
+        """The pixel tables and the reference of the density axis.
 
         The axis shows the negative as the pre-calibration controls see it:
-        after the light conversion and the test chart grey line, measured from the same reference the density curves use.
+        after the roll conversion (grey line or process correction), measured
+        from the same reference the density curves use.
         """
-        variant = self.light_variant(light)
+        variant = self.light_variant()
         exposure = np.log10(
             np.maximum(self.captured_exposures, 1.0)
             / np.maximum(self.meter_exposures, 1.0)
@@ -1268,22 +1269,21 @@ class NikonEditSession:
     def _density_source(self, source: np.ndarray, tables: Optional[np.ndarray]) -> np.ndarray:
         return source if tables is None else light_conversion.apply_lut(source, tables)
 
-    def absolute_density_bounds(self, light: str = "tungsten") -> np.ndarray:
-        light = light_conversion.normalize_light(light)
-        cached = self._absolute_density_bounds.get(light)
+    def absolute_density_bounds(self) -> np.ndarray:
+        cached = self._absolute_density_bounds
         if cached is not None:
             return cached.copy()
-        tables, reference = self.density_view(light)
+        tables, reference = self.density_view()
         bounds, _reference = shared_relative_density_bounds(
             self._density_source(self.sources["display"], tables),
             source_max=FS16,
             reference=reference,
         )
-        self._absolute_density_bounds[light] = bounds
+        self._absolute_density_bounds = bounds
         return bounds.copy()
 
-    def density_bounds_for_crop(self, crop_bounds, light: str = "tungsten") -> np.ndarray:
-        tables, reference = self.density_view(light)
+    def density_bounds_for_crop(self, crop_bounds) -> np.ndarray:
+        tables, reference = self.density_view()
         bounds, _reference = shared_relative_density_bounds(
             self._density_source(crop_normalized(self.sources["display"], crop_bounds), tables),
             source_max=FS16,
@@ -1292,10 +1292,10 @@ class NikonEditSession:
         return bounds
 
     def histograms(
-        self, bins: int = 128, density_bounds=None, crop_bounds=None, light: str = "tungsten"
+        self, bins: int = 128, density_bounds=None, crop_bounds=None
     ) -> Dict[str, object]:
-        bounds = self.absolute_density_bounds(light) if density_bounds is None else np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
-        tables, reference = self.density_view(light)
+        bounds = self.absolute_density_bounds() if density_bounds is None else np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
+        tables, reference = self.density_view()
         source = self.sources["display"]
         if crop_bounds is not None:
             source = crop_normalized(source, crop_bounds)
@@ -1310,13 +1310,13 @@ class NikonEditSession:
             payload[name] = (visible / visible.max() if visible.max() else visible).tolist()
         return payload
 
-    def density_at(self, x: float, y: float, density_bounds, light: str = "tungsten") -> list[float]:
+    def density_at(self, x: float, y: float, density_bounds) -> list[float]:
         """Return one editor-preview pixel on the shared density axis."""
         source = self.sources["editor"]
         height, width = source.shape[:2]
         column = min(width - 1, max(0, int(float(x) * width)))
         row = min(height - 1, max(0, int(float(y) * height)))
-        tables, reference = self.density_view(light)
+        tables, reference = self.density_view()
         pixel = self._density_source(source[row : row + 1, column : column + 1], tables)[0, 0]
         linear = pixel.astype(np.float32) / FS16
         density = -np.log10(np.clip(linear, 1.0 / self.native_max, 1.0))

@@ -1,0 +1,212 @@
+"""Film process correction: film base, slopes and light, before Nikon's builder.
+
+User direction (2026-11-05), from the 500T mechanism work
+(``diagnostics/500t-mechanism/FINDINGS.md``, sections 1, 7 to 9). Nikon's
+fixed curves expect a C-41 negative. An ECN-2 negative differs in two ways,
+and a frame shot in a light the film is not balanced for adds a third:
+
+1. Film base. Nikon's builder starts each channel's curve at an assumed C-41
+   film base and never moves it up to a denser one. An ECN-2 base is bluer
+   and denser, so Nikon reads the bare film base as blue at every tone. The
+   correction puts the roll film base on Nikon's grey line at green's
+   exposure: each channel keeps the film's own density above its base.
+2. Slopes. Vision3's blue density rises more slowly against green than
+   Nikon's curves expect. The correction stretches each channel's density
+   above film base by a factor (``ECN2_SLOPE_FACTORS``), anchored at the base.
+3. Light. Once 1 and 2 hold, a frame shot in a light the film is not
+   balanced for is one constant exposure offset per channel. The correction
+   applies it in Nikon's exposure reading as a gain on the exposure above
+   film base, so film base stays put.
+
+Then one shared exposure step (``lift``) makes sure no channel is thinner
+than the scan anywhere, as the grey line does (``grey_line``): a thinner
+density raises codes past full scale and clips.
+
+The tables run on the raw negative, to the scan and the meter alike, in the
+slot of the grey line (``NikonEditSession.light_variant``). Inputs are the
+pixels (film base), the user's film type and each frame's light; the factors
+and shifts are constants of the film process.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Mapping, Tuple
+
+import numpy as np
+
+from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
+
+
+#: Density-above-base stretch for ECN-2 film, red, green, blue. Measured on
+#: the first 500T roll (``diagnostics/roll-slope-test``); it also holds on the
+#: second 500T roll (``diagnostics/500t-mechanism/FINDINGS.md``, section 9).
+#: The user chose one constant of the film process (2026-11-05); a per-roll
+#: measurement that ignores scene colour is follow-up work.
+ECN2_SLOPE_FACTORS = (1.006, 1.0, 1.544)
+#: Daylight on tungsten-balanced film, in log exposure, red, green, blue:
+#: Kodak's 500T layer shift, D55 against 3200K, undone. Tungsten light on
+#: daylight-balanced film takes the opposite.
+DAYLIGHT_ON_TUNGSTEN = (0.213, 0.0, -0.291)
+TUNGSTEN_ON_DAYLIGHT = tuple(-v for v in DAYLIGHT_ON_TUNGSTEN)
+
+FILM_TYPES = ("c41", "ecn2")
+LIGHTS = ("daylight", "tungsten")
+
+
+@dataclass(frozen=True)
+class ProcessCorrection:
+    """One frame's process correction.
+
+    ``film_base``: put the roll film base on Nikon's grey line. ``factors``:
+    each channel's density-above-base stretch. ``shift``: each channel's
+    exposure shift in Nikon's reading, as a gain above film base.
+    """
+
+    film_base: bool = False
+    factors: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    shift: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @property
+    def active(self) -> bool:
+        return self.film_base or any(f != 1.0 for f in self.factors) or any(s != 0.0 for s in self.shift)
+
+    def to_mapping(self) -> dict:
+        return {
+            "film_base": bool(self.film_base),
+            "factors": [round(float(v), 9) for v in self.factors],
+            "shift": [round(float(v), 9) for v in self.shift],
+        }
+
+    def fingerprint(self) -> str:
+        return json.dumps(self.to_mapping(), sort_keys=True)
+
+
+def for_frame(film_type: str, ecn2_development: bool, balance: str, frame_light) -> ProcessCorrection:
+    """The correction for one frame from the roll's film settings.
+
+    ``film_type`` is "c41" or "ecn2". ``ecn2_development``: C-41 film
+    developed in ECN-2 (film base correction only, 2026-11-05). ``balance``:
+    the light the film is balanced for. ``frame_light``: the frame's light, or
+    None when the roll has no analysis (no shift).
+    """
+    if film_type not in FILM_TYPES:
+        raise ValueError("the film type must be c41 or ecn2")
+    if balance not in LIGHTS:
+        raise ValueError("the film balance must be daylight or tungsten")
+    if frame_light is not None and frame_light not in LIGHTS:
+        raise ValueError("the frame light must be daylight or tungsten")
+    ecn2 = film_type == "ecn2"
+    shift = (0.0, 0.0, 0.0)
+    if frame_light is not None and frame_light != balance:
+        shift = DAYLIGHT_ON_TUNGSTEN if frame_light == "daylight" else TUNGSTEN_ON_DAYLIGHT
+    return ProcessCorrection(
+        film_base=ecn2 or (film_type == "c41" and bool(ecn2_development)),
+        factors=ECN2_SLOPE_FACTORS if ecn2 else (1.0, 1.0, 1.0),
+        shift=tuple(float(v) for v in shift),
+    )
+
+
+def _reading(correction: ProcessCorrection, curves: NikonCurves, builder_base: np.ndarray, channel: int, above):
+    """Nikon's exposure reading of density ``above`` film base, one channel."""
+    above = correction.factors[channel] * np.maximum(np.asarray(above, dtype=np.float64), 0.0)
+    if correction.film_base:
+        base_reading = curves.exposure(1, builder_base[1])
+        start = curves.density(channel, base_reading)
+    else:
+        start = builder_base[channel]
+        base_reading = curves.exposure(channel, start)
+    y = curves.exposure(channel, start + above)
+    shift = correction.shift[channel]
+    if shift:
+        y = base_reading + np.log10(1.0 + (10.0 ** (y - base_reading) - 1.0) * 10.0 ** shift)
+    return y
+
+
+def moves(correction: ProcessCorrection, master, templates, builder_base) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Return (above, moved, lift) on the sampled densities above film base.
+
+    ``moved[c]`` is channel c's new density above film base for each sampled
+    density above film base. ``builder_base`` is the roll film base in the
+    builder's density scale.
+    """
+    curves = NikonCurves(master, templates)
+    builder_base = np.asarray(builder_base, dtype=np.float64).reshape(3)
+    grid = np.linspace(0.0, SPAN, POINTS)
+    readings = [_reading(correction, curves, builder_base, c, grid) for c in range(3)]
+
+    def moved_for(lift: float) -> np.ndarray:
+        return np.stack([curves.density(c, readings[c] + lift) - builder_base[c] for c in range(3)])
+
+    def margin(lift: float) -> float:
+        return float(np.min(moved_for(lift) - grid))
+
+    lift = 0.0
+    if margin(0.0) < 0.0:
+        if margin(MAX_LIFT) < 0.0:
+            raise ValueError("the film base is too far from Nikon's grey line")
+        low, high = 0.0, MAX_LIFT
+        for _ in range(40):
+            middle = 0.5 * (low + high)
+            low, high = (low, middle) if margin(middle) >= 0.0 else (middle, high)
+        lift = high
+    return grid, moved_for(lift), lift
+
+
+def tables(correction: ProcessCorrection, master, templates, base_density, builder_base) -> np.ndarray:
+    """Tables that apply the correction to 16-bit codes.
+
+    ``base_density`` is the film base as -log10(code / 65535) in the same
+    coordinate as the codes. No code rises: no channel gets thinner. Code 0
+    stays 0.
+    """
+    base = np.asarray(base_density, dtype=np.float64).reshape(3)
+    grid, moved, _lift = moves(correction, master, templates, builder_base)
+    codes = np.arange(FS16 + 1, dtype=np.float64)
+    density = -np.log10(np.maximum(codes, 1.0) / FS16)
+    result = np.empty((3, FS16 + 1), dtype=np.uint16)
+    for channel in range(3):
+        above = density - base[channel]
+        y = moved[channel]
+        end = (y[-1] - y[-2]) / (grid[-1] - grid[-2])
+        new = np.where(
+            above <= 0.0, above + y[0],
+            np.where(above <= grid[-1], np.interp(above, grid, y), y[-1] + (above - grid[-1]) * end),
+        )
+        new = np.maximum(new, above)
+        table = np.clip(np.rint(FS16 * 10.0 ** (-(base[channel] + new))), 0, FS16).astype(np.uint16)
+        table = np.minimum(table, codes.astype(np.uint16))
+        table[0] = 0
+        result[channel] = table
+    return result
+
+
+def black_point(correction: ProcessCorrection, master, templates, builder_base) -> Tuple[float, float, float]:
+    """The moved film base in the builder's density scale: every frame's black."""
+    builder_base = np.asarray(builder_base, dtype=np.float64).reshape(3)
+    _grid, moved, _lift = moves(correction, master, templates, builder_base)
+    return tuple(float(v) for v in builder_base + moved[:, 0])
+
+
+def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
+    return ProcessCorrection(
+        film_base=bool(value.get("film_base", False)),
+        factors=tuple(float(v) for v in value.get("factors", (1.0, 1.0, 1.0))),
+        shift=tuple(float(v) for v in value.get("shift", (0.0, 0.0, 0.0))),
+    )
+
+
+__all__ = [
+    "DAYLIGHT_ON_TUNGSTEN",
+    "ECN2_SLOPE_FACTORS",
+    "FILM_TYPES",
+    "LIGHTS",
+    "ProcessCorrection",
+    "TUNGSTEN_ON_DAYLIGHT",
+    "black_point",
+    "for_frame",
+    "from_mapping",
+    "moves",
+    "tables",
+]
