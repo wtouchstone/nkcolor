@@ -171,3 +171,23 @@ def test_the_curves_can_aim_a_grey_at_another_target():
         points = np.asarray(curves[name])
         moved = np.interp(norm(axis(g)), points[:, 0], points[:, 1])
         assert np.max(np.abs(moved - norm(factor * g))) < 0.01
+
+
+def test_the_curves_keep_film_base_in_place():
+    """User report 2026-11-07: purple-blue shadows. The curves moved film base
+    (red +0.028, blue -0.039 on the Berlin 500T roll); film base is every
+    frame's black point, so it must stay put in every channel."""
+    from nkcolor.roll_grey import neutralizing_curves
+
+    green = np.linspace(0.035, 1.2, 24)
+    scale = GreyScale(
+        green=tuple(green), red=tuple(green - 0.03), blue=tuple(green + 0.1 + 0.2 * green),
+        share=tuple(np.ones(24) / 24), frame_count=1, base=(0, 0, 0), base_frames=(0, 0, 0),
+    )
+    low, high = np.full(3, -0.0866), np.full(3, 2.316)
+    curves = neutralizing_curves(scale, low, high)
+    base = 0.0866 / (2.316 + 0.0866)
+    for name in ("red", "green", "blue"):
+        points = np.asarray(curves[name])
+        assert np.interp(base, points[:, 0], points[:, 1]) == pytest.approx(base, abs=1e-5)
+        assert np.interp(base / 2, points[:, 0], points[:, 1]) == pytest.approx(base / 2, abs=1e-5)

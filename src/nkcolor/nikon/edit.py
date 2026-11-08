@@ -158,6 +158,30 @@ def _converted_density(base: np.ndarray, tables: Optional[np.ndarray]) -> np.nda
     return (-np.log10(np.maximum(codes, 1) / FS16)).astype(np.float32)
 
 
+def _film_base_move(
+    source_base: np.ndarray,
+    source_tables: Optional[np.ndarray],
+    meter_base: np.ndarray,
+    meter_tables: Optional[np.ndarray],
+) -> np.ndarray:
+    """How far the conversion tables move film base, per channel.
+
+    A film base thinner than full scale clips at code 65,535 before its table,
+    so ``_converted_density`` reads it too dense. Each channel is read in the
+    coordinate (scan or meter) where its base is denser; both tables make the
+    same move above base. User report, 2026-11-07 ("shadows still blue
+    purple"): the Berlin 500T meter clipped blue film base by up to 0.115, so
+    blue's density axis started 0.105 above its black point.
+    """
+    if source_tables is None or meter_tables is None:
+        return np.zeros(3, dtype=np.float64)
+    source_base = np.asarray(source_base, dtype=np.float64)
+    meter_base = np.asarray(meter_base, dtype=np.float64)
+    source_move = _converted_density(source_base, source_tables) - source_base
+    meter_move = _converted_density(meter_base, meter_tables) - meter_base
+    return np.where(source_base >= meter_base, source_move, meter_move)
+
+
 def _density_reference(linear: np.ndarray, rect: Sequence[int]) -> np.ndarray:
     return density_reference(linear, rect)
 
@@ -651,7 +675,9 @@ class NikonEditSession:
             # roll axis. The frame's thinnest pixel cancelled most of that
             # (user report, 2026-10-30: a frame 1.87 EV over showed the same
             # black and white points as the 0 EV frame).
-            reference = _converted_density(meter_base, meter_tables)
+            reference = (meter_base + _film_base_move(
+                source_base, source_tables, meter_base, meter_tables
+            )).astype(np.float32)
         key_parts = (context.key, "converted")
         if conversion is not None:
             key_parts += ("roll", conversion.fingerprint())
@@ -698,9 +724,16 @@ class NikonEditSession:
         """
         source_base, _status = self._film_base_density()
         variant = self.light_variant()
-        tables = None if variant is None else variant.source_tables
         context = self.frame_context
-        return _converted_density(source_base, tables).astype(np.float64) + np.log10(
+        meter_base = source_base + np.log10(
+            np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
+            / np.maximum(np.asarray(context.meter_exposures, dtype=np.float64), 1.0)
+        )
+        move = (
+            np.zeros(3) if variant is None
+            else _film_base_move(source_base, variant.source_tables, meter_base, variant.meter_tables)
+        )
+        return np.asarray(source_base, dtype=np.float64) + move + np.log10(
             np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
             / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
         )

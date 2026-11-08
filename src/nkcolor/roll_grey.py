@@ -382,8 +382,12 @@ def neutralizing_curves(
     (3, n) array, from green's density on the grey scale; the web UI passes
     Nikon's grey line (``nikon.grey_line.line_above_base``, user direction
     2026-11-07). Without it a grey leaves with equal densities. Green stays
-    straight. Each curve runs from input 0 to input 1: past the measured
-    range it follows the slope of the nearest measured part.
+    straight. Each curve runs from input 0 to input 1. Film base (density 0)
+    stays where it is in every channel, because it is every frame's black
+    point; below it the curve is straight, and from it the curve runs
+    straight to the first measured point (user report, 2026-11-07: purple-blue
+    shadows; the curves moved film base by red +0.028 and blue -0.039). Past
+    the top of the measured range it follows the slope of the top part.
     """
     low = np.asarray(low, dtype=np.float64).reshape(3)
     high = np.asarray(high, dtype=np.float64).reshape(3)
@@ -404,10 +408,10 @@ def neutralizing_curves(
         samples = np.linspace(nx[0], nx[-1], CURVE_POINTS)
         values = np.interp(samples, nx, ny)
         tail = max(1, len(nx) // 4)
-        start_slope = (ny[tail] - ny[0]) / max(nx[tail] - nx[0], 1e-9)
         end_slope = (ny[-1] - ny[-1 - tail]) / max(nx[-1] - nx[-1 - tail], 1e-9)
-        points = [(0.0, values[0] - samples[0] * start_slope)]
-        points += [(float(a), float(b)) for a, b in zip(samples, values) if 0.0 < a < 1.0]
+        base = float(np.clip(-low[channel] / span[channel], 0.0, 1.0))
+        points = [(0.0, 0.0)] + ([(base, base)] if base > 0.0 else [])
+        points += [(float(a), float(b)) for a, b in zip(samples, values) if base < a < 1.0]
         points.append((1.0, values[-1] + (1.0 - samples[-1]) * end_slope))
         result = []
         for a, b in points:

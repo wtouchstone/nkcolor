@@ -540,7 +540,14 @@ def derive_builder_parameters(
     ``black_densities`` is not Nikon's: a pre-calibration feature (the test
     chart correction) sets each channel's black point to the roll's film base
     in the builder's density scale, in place of the frame's thinnest meter
-    pixel. The default None keeps Nikon's exact result.
+    pixel. The scan exposure and the table's full-scale density then follow
+    that black too, so film base sits at code 65,535 and every channel can
+    reach black. With Nikon's frame-content placement, a channel whose
+    thinnest meter pixel was denser than film base never reached black, and
+    the shadows took that channel's colour (user report, 2026-11-07: "shadows
+    still blue purple"; blue's thinnest pixel sat 0.02-0.23 above film base
+    on 20 of the 39 Berlin 500T frames). The default None keeps Nikon's exact
+    result.
 
     ``balance_shifts`` is not Nikon's either: the editor's manual colour
     balance (user request, 2026-11-02) gives the red and blue shifts in place
@@ -647,11 +654,18 @@ def derive_builder_parameters(
         interpolate_characteristic(control_y[c], control_x[c], top)
         for c in range(3)
     ])
+    black_exposures = None
+    if black_densities is not None and not variant.align_high_density_to_bottom:
+        # Film base at full scale: the table reads code 65,535 as the black
+        high_density = np.asarray(black, dtype=np.float64).copy()
+        black_exposures = tuple(int(value) for value in np.trunc(base * 10.0 ** high_density))
 
     return BuilderParameters(
         densities=densities,
         final_exposures=(
-            tuple(int(value) for value in np.trunc(base * 10.0 ** high_density))
+            black_exposures
+            if black_exposures is not None
+            else tuple(int(value) for value in np.trunc(base * 10.0 ** high_density))
             if variant.align_high_density_to_bottom
             else final_scan_exposures(
                 base_exposures, meter_exposures, ranges.balanced_high

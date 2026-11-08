@@ -290,9 +290,15 @@ def test_black_point_override_keeps_nikon_exact_by_default_and_moves_only_the_bl
     same = nikonmd3.derive_builder_parameters(*args, black_densities=exact.high_density)
     assert np.array_equal(same.channel_end, exact.channel_end) and same.top == exact.top
     moved = nikonmd3.derive_builder_parameters(*args, black_densities=exact.high_density + 0.05)
-    assert np.array_equal(moved.high_density, exact.high_density)
     assert np.array_equal(moved.control_x, exact.control_x)
     assert np.all(moved.channel_end > exact.channel_end)
+    # 2026-11-08 (user report: "shadows still blue purple"): the black sits at
+    # full scale, in the table and in the scan exposure, so it is reachable
+    black = exact.high_density + 0.05
+    assert np.array_equal(moved.high_density, black)
+    assert moved.final_exposures == tuple(
+        int(v) for v in np.trunc(np.asarray(base_exposures, dtype=np.float64) * 10.0 ** black)
+    )
 
 
 def test_balance_override_keeps_nikon_exact_by_default_and_moves_only_red_and_blue():

@@ -146,3 +146,28 @@ def test_an_edit_session_reports_the_far_film_base_and_still_builds():
     assert far.conversion_warning() == pc.FAR_FROM_GREY_LINE
     model = far.precalibration_model(EditSettings.from_mapping({"cms": False}))
     assert model.tables.shape[0] == 3
+
+
+BERLIN_006 = (Path(__file__).resolve().parents[2]
+              / "images/nikon-capture/ls50/vision3 500t xa berlin roll (low res)"
+              / "Olympus XA Vision3 500T Berlin (006).tiff")
+
+
+@pytest.mark.skipif(not BERLIN_006.exists(), reason="the Berlin 500T roll is not present")
+def test_the_density_axis_starts_at_the_black_when_the_meter_clips_film_base():
+    # User report, 2026-11-07: "shadows still blue purple". The meter clipped
+    # blue film base at full scale, so blue's density axis started up to
+    # 0.105 above its black point and blue never reached black.
+    probe = NikonEditSession(BERLIN_006)
+    context = probe.frame_context
+    meter = np.log10(np.asarray(context.meter_exposures, dtype=np.float64))
+    captured = np.log10(np.asarray(context.captured_exposures, dtype=np.float64))
+    startup = np.log10(np.asarray(context.startup_exposures, dtype=np.float64))
+    meter_base = np.array([0.3, 0.3, -0.1])
+    roll_base = meter_base + meter
+    assert np.all(roll_base - captured > 0.0), "the scan keeps this film base"
+    correction = pc.for_frame("ecn2", False, "tungsten", "tungsten")
+    session = NikonEditSession(BERLIN_006, roll_conversion=rn.RollConversion(base=roll_base, process=correction))
+    variant = session.light_variant()
+    black_in_meter = np.asarray(variant.context.roll_black) - meter + startup
+    assert np.allclose(variant.context.reference, black_in_meter, atol=2e-3)
