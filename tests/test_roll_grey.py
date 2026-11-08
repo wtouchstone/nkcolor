@@ -151,3 +151,23 @@ def test_the_neutral_gate_keeps_the_pixels_nikons_analyzer_keeps():
         grey = nikon_neutral_mask(rows, exposure, variant=variant)
         assert np.array_equal(grey, masks.all(axis=1))
         assert 0 < grey.sum() < rows.shape[0]
+
+
+def test_the_curves_can_aim_a_grey_at_another_target():
+    """2026-11-07: the web UI aims a grey at Nikon's grey line, where red rises
+    less and blue more than green."""
+    from nkcolor.roll_grey import neutralizing_curves
+
+    green = np.linspace(0.05, 1.2, 24)
+    scale = GreyScale(
+        green=tuple(green), red=tuple(_red_axis(green)), blue=tuple(_blue_axis(green)),
+        share=tuple(np.ones(24) / 24), frame_count=1, base=(0, 0, 0), base_frames=(0, 0, 0),
+    )
+    low, high = np.full(3, -0.2), np.full(3, 3.0)
+    curves = neutralizing_curves(scale, low, high, target=lambda g: np.stack((0.8 * g, g, 1.1 * g)))
+    norm = lambda d: (d - low[0]) / (high[0] - low[0])
+    g = np.linspace(0.2, 1.1, 10)
+    for name, axis, factor in (("red", _red_axis, 0.8), ("blue", _blue_axis, 1.1)):
+        points = np.asarray(curves[name])
+        moved = np.interp(norm(axis(g)), points[:, 0], points[:, 1])
+        assert np.max(np.abs(moved - norm(factor * g))) < 0.01

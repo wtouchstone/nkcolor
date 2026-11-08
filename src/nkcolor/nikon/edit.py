@@ -690,6 +690,21 @@ class NikonEditSession:
         variant = self.light_variant()
         return None if variant is None else variant.warning
 
+    def converted_builder_base(self) -> np.ndarray:
+        """The film base after the roll conversion, in the builder's density scale.
+
+        Where the density axis starts (``density_view``), moved to the
+        start-up exposure. Auto neutralize measures its grey scale above it.
+        """
+        source_base, _status = self._film_base_density()
+        variant = self.light_variant()
+        tables = None if variant is None else variant.source_tables
+        context = self.frame_context
+        return _converted_density(source_base, tables).astype(np.float64) + np.log10(
+            np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
+            / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
+        )
+
     def builder_film_base(self) -> np.ndarray:
         """The film base in the builder's density scale (start-up exposure)."""
         source_base, _status = self._film_base_density()

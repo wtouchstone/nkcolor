@@ -370,32 +370,36 @@ CURVE_POINTS = 9
 
 
 def neutralizing_curves(
-    scale: GreyScale, low: Sequence[float], high: Sequence[float]
+    scale: GreyScale, low: Sequence[float], high: Sequence[float], target=None,
 ) -> Mapping[str, list]:
     """Pre-calibration curve points that make the grey scale neutral.
 
     ``scale`` must be measured in the pre-calibration density domain: each
     image's density minus that image's reference density. ``low`` and
     ``high`` are the global dmin and dmax of that domain, per channel. A
-    curve maps a channel's normalized density to the normalized density that
-    green has on the grey scale, so a grey leaves with equal densities. Green
-    stays straight. Each curve runs from input 0 to input 1: past the
-    measured range it follows the slope of the nearest measured part.
+    curve maps a channel's normalized density to the density a grey must
+    leave with. ``target(green)`` gives that density for each channel as a
+    (3, n) array, from green's density on the grey scale; the web UI passes
+    Nikon's grey line (``nikon.grey_line.line_above_base``, user direction
+    2026-11-07). Without it a grey leaves with equal densities. Green stays
+    straight. Each curve runs from input 0 to input 1: past the measured
+    range it follows the slope of the nearest measured part.
     """
     low = np.asarray(low, dtype=np.float64).reshape(3)
     high = np.asarray(high, dtype=np.float64).reshape(3)
     span = np.maximum(high - low, 1e-9)
     green = np.asarray(scale.green, dtype=np.float64)
+    goal = np.stack([green] * 3) if target is None else np.asarray(target(green), dtype=np.float64)
     curves = {"green": [[0.0, 0.0], [1.0, 1.0]]}
     for channel, name in ((0, "red"), (2, "blue")):
         x = np.maximum.accumulate(np.asarray(getattr(scale, name), dtype=np.float64))
         keep = np.r_[True, np.diff(x) > 1e-6]
-        x, y = x[keep], green[keep]
+        x, y = x[keep], goal[channel][keep]
         if len(x) < 2:
             curves[name] = [[0.0, 0.0], [1.0, 1.0]]
             continue
         nx = (x - low[channel]) / span[channel]
-        # The channel's output density is green's: low + y * span = green.
+        # The channel's output density is the goal: low + y * span = goal.
         ny = (y - low[channel]) / span[channel]
         samples = np.linspace(nx[0], nx[-1], CURVE_POINTS)
         values = np.interp(samples, nx, ny)

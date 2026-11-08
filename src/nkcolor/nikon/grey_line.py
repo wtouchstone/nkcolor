@@ -238,6 +238,28 @@ class NikonCurves:
         return np.where(d < x[0], below, np.where(d > x[-1], above, np.interp(d, x, m)))
 
 
+def line_above_base(master, templates, builder_base, green_above) -> np.ndarray:
+    """Each channel's density above its film base for a grey on Nikon's line.
+
+    ``green_above`` is green's density above its base. A grey gives every
+    channel the same exposure step above that channel's base on Nikon's
+    fixed curves (one exposure in all three channels when the base is on the
+    line). Nikon's curves rise at different rates (red 0.495, green 0.59,
+    blue 0.65 per exposure), so the three densities above base differ.
+    ``builder_base`` is the film base in the builder's density scale.
+    Returns a (3, n) array; row 1 is ``green_above``.
+    """
+    curves = NikonCurves(master, templates)
+    base = np.asarray(builder_base, dtype=np.float64).reshape(3)
+    green = np.asarray(green_above, dtype=np.float64).reshape(-1)
+    step = curves.exposure(1, base[1] + green) - curves.exposure(1, base[1])
+    result = np.stack([
+        curves.density(c, curves.exposure(c, base[c]) + step) - base[c] for c in range(3)
+    ])
+    result[1] = green
+    return result
+
+
 def _grid() -> np.ndarray:
     return np.linspace(0.0, SPAN, POINTS)
 
@@ -353,4 +375,4 @@ def summary(path: GreyPath, master, templates, builder_base, *, samples: int = 1
     }
 
 
-__all__ = ["GreyPath", "NikonCurves", "fit_path", "lift_for", "moves", "summary", "tables"]
+__all__ = ["GreyPath", "NikonCurves", "fit_path", "lift_for", "line_above_base", "moves", "summary", "tables"]

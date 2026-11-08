@@ -219,3 +219,21 @@ def test_a_new_roll_conversion_measures_the_highlight_white_point_again():
     fresh = NikonEditSession(CAPTURE, roll_conversion=on)
     expected = np.asarray(fresh.render_post_cms(settings, quality="display", recovery_bounds=bounds)[0])
     assert np.array_equal(switched, expected)
+
+
+def test_a_grey_on_nikons_line_rises_at_each_curves_rate():
+    """2026-11-07: Nikon's curves rise at red 0.495, green 0.59, blue 0.65 per
+    exposure, so a grey's densities above base differ by channel."""
+    from nkcolor.nikon import assets, builder, grey_line
+
+    master, templates = builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")
+    curves = grey_line.NikonCurves(master, templates)
+    y0 = curves.master[curves.corners[1]] + 0.2
+    base = np.array([curves.density(c, y0) for c in range(3)])
+    green = np.linspace(0.0, 1.5, 7)
+    line = grey_line.line_above_base(master, templates, base, green)
+    assert np.array_equal(line[1], green)
+    # One exposure in all three channels at every step
+    readings = np.array([curves.exposure(c, base[c] + line[c]) for c in range(3)])
+    assert np.allclose(readings, readings[1], atol=1e-9)
+    assert line[0, -1] < green[-1] < line[2, -1]
