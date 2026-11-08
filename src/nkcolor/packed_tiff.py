@@ -159,6 +159,47 @@ def _zip_names(payload: bytes) -> list[str]:
         raise ValueError("the nkcolor packed data is damaged") from error
 
 
+def _write_packed_pixels(
+    path: Path,
+    pixels: np.ndarray,
+    entries: Mapping[str, bytes],
+    descriptor: Mapping[str, object],
+    scan_dpi: object,
+) -> None:
+    """Write one packed TIFF: the pixels, and the entries in its private tag."""
+    archive = dict(entries)
+    archive["packed.json"] = (
+        json.dumps(dict(descriptor), sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    payload = PACKED_MAGIC + _zip_payload(archive)
+    packed_names = _zip_names(payload)
+    if len(packed_names) != len(set(packed_names)) or set(packed_names) != set(archive):
+        missing = sorted(set(archive) - set(packed_names))
+        unexpected = sorted(set(packed_names) - set(archive))
+        raise ValueError(
+            "packed TIFF assembly changed its file list; "
+            f"missing={missing}; unexpected={unexpected}"
+        )
+
+    write_options = {}
+    if pixels.shape[2] == 4:
+        write_options["extrasamples"] = ["unspecified"]
+    if scan_dpi:
+        write_options["resolution"] = (float(scan_dpi), float(scan_dpi))
+        write_options["resolutionunit"] = "INCH"
+    tifffile.imwrite(
+        path,
+        pixels,
+        photometric="rgb",
+        planarconfig="contig",
+        compression=None,
+        metadata=None,
+        bigtiff=(pixels.nbytes + len(payload) > 4_000_000_000),
+        extratags=[(PACKED_TIFF_TAG, "B", len(payload), payload, True)],
+        **write_options,
+    )
+
+
 @dataclass(frozen=True)
 class PackedTiff:
     path: Path
@@ -304,38 +345,14 @@ def pack_capture_tiff(
             }
             if infrared_name:
                 descriptor["source_infrared_sha256"] = bundle.manifest["sha256"][str(infrared_name)]
-            entries["packed.json"] = (
-                json.dumps(descriptor, sort_keys=True, separators=(",", ":")) + "\n"
-            ).encode("utf-8")
-            payload = PACKED_MAGIC + _zip_payload(entries)
-            packed_names = _zip_names(payload)
-            if len(packed_names) != len(set(packed_names)) or set(packed_names) != set(entries):
-                missing = sorted(set(entries) - set(packed_names))
-                unexpected = sorted(set(packed_names) - set(entries))
-                raise ValueError(
-                    "packed TIFF assembly changed its file list; "
-                    f"missing={missing}; unexpected={unexpected}"
-                )
             report(0.65, "assembled evidence")
-
-            write_options = {}
-            if packed_pixels.shape[2] == 4:
-                write_options["extrasamples"] = ["unspecified"]
-            scan_dpi = stored_manifest["scan"].get("dpi")
-            if scan_dpi:
-                write_options["resolution"] = (float(scan_dpi), float(scan_dpi))
-                write_options["resolutionunit"] = "INCH"
             report(0.66, "writing packed TIFF")
-            tifffile.imwrite(
+            _write_packed_pixels(
                 temporary,
                 packed_pixels,
-                photometric="rgb",
-                planarconfig="contig",
-                compression=None,
-                metadata=None,
-                bigtiff=(packed_pixels.nbytes + len(payload) > 4_000_000_000),
-                extratags=[(PACKED_TIFF_TAG, "B", len(payload), payload, True)],
-                **write_options,
+                entries,
+                descriptor,
+                stored_manifest["scan"].get("dpi"),
             )
             report(0.95, "wrote packed TIFF")
             report(0.96, "publishing packed TIFF")
@@ -349,9 +366,90 @@ def pack_capture_tiff(
     if not is_packed_tiff(destination):
         raise ValueError(f"packed TIFF validation failed: {destination}")
     report(1.0, "published packed TIFF")
-    packed_files = dict(entries)
-    packed_files.pop("packed.json")
-    return PackedTiff(destination, descriptor, stored_manifest, packed_files)
+    return PackedTiff(destination, descriptor, stored_manifest, dict(entries))
+
+
+def _block_mean(pixels: np.ndarray, factor: int) -> np.ndarray:
+    """Average each ``factor`` by ``factor`` block of 16-bit pixels, rounded."""
+    height, width = (int(pixels.shape[0]) // factor, int(pixels.shape[1]) // factor)
+    if height < 1 or width < 1:
+        raise ValueError("the scan is smaller than one reduced pixel")
+    channels = int(pixels.shape[2])
+    count = factor * factor
+    output = np.empty((height, width, channels), dtype=np.uint16)
+    rows = max(1, (16 * 1024 * 1024) // max(1, width * factor * factor * channels * 4))
+    for start in range(0, height, rows):
+        stop = min(height, start + rows)
+        block = np.asarray(
+            pixels[start * factor : stop * factor, : width * factor], dtype=np.uint32
+        ).reshape(stop - start, factor, width, factor, channels)
+        total = block.sum(axis=(1, 3), dtype=np.uint64)
+        output[start:stop] = ((total + count // 2) // count).astype(np.uint16)
+    return output
+
+
+def reduce_packed_tiff(source: Path, destination: Path, factor: int) -> PackedTiff:
+    """Write a smaller copy of one packed TIFF, for troubleshooting.
+
+    Each copy pixel is the rounded mean of a ``factor`` by ``factor`` block of
+    scan pixels. The Nikon evidence (meter scan, Nikon's frame setup capture,
+    exposures) is copied unchanged, so Nikon's frame setup reads the same
+    meter pixels. The copy gets its own scan identity, so a cache never mixes
+    it with the source. ``reduced_from`` in the descriptor names the source.
+    """
+    factor = int(factor)
+    if factor < 2:
+        raise ValueError("the reduction factor must be 2 or more")
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    packed = read_packed_tiff(source, verify=True)
+    manifest_name = "nikon-metadata/manifest.json"
+    stored_manifest = json.loads(packed.files[manifest_name])
+    scan = stored_manifest["scan"]
+    with tifffile.TiffFile(source) as handle:
+        pixels = _block_mean(handle.pages[0].asarray(), factor)
+    pixel_sha256 = _pixel_sha256(pixels)
+    source_shape = [int(value) for value in scan["shape"]]
+    scan["shape"] = [int(value) for value in pixels.shape]
+    if scan.get("dpi"):
+        scan["dpi"] = max(1, int(round(float(scan["dpi"]) / factor)))
+    source_scan_sha256 = str(stored_manifest["sha256"][scan["file"]])
+    stored_manifest["sha256"][scan["file"]] = pixel_sha256
+
+    entries = dict(packed.files)
+    entries[manifest_name] = (
+        json.dumps(stored_manifest, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    descriptor = {
+        key: value
+        for key, value in packed.descriptor.items()
+        if key not in ("sha256", "source_infrared_sha256")
+    }
+    descriptor.update({
+        "pixel_sha256": pixel_sha256,
+        "pixel_shape": [int(value) for value in pixels.shape],
+        "pixel_dtype": str(pixels.dtype),
+        "source_scan_sha256": pixel_sha256,
+        "sha256": {name: _sha256_bytes(data) for name, data in entries.items()},
+        "reduced_from": {
+            "factor": factor,
+            "pixel_shape": source_shape,
+            "source_scan_sha256": source_scan_sha256,
+            "pixel_sha256": str(packed.descriptor.get("pixel_sha256", "")),
+        },
+    })
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _write_packed_pixels(temporary, pixels, entries, descriptor, scan.get("dpi"))
+        os.replace(temporary, destination)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return read_packed_tiff(destination, verify=True)
 
 
 def pack_roll(source: Path, destination: Path) -> list[Path]:

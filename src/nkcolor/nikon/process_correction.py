@@ -20,7 +20,11 @@ and a frame shot in a light the film is not balanced for adds a third:
 
 Then one shared exposure step (``lift``) makes sure no channel is thinner
 than the scan anywhere, as the grey line does (``grey_line``): a thinner
-density raises codes past full scale and clips.
+density raises codes past full scale and clips. When even the largest step
+(``MAX_LIFT``) is not enough, the correction uses the largest step, the tables
+keep every thinner code at the scan's own value, and ``fit_warning`` names the
+problem (user direction, 2026-11-07: "throw the exclamation but still try to
+render it").
 
 The tables run on the raw negative, to the scan and the meter alike, in the
 slot of the grey line (``NikonEditSession.light_variant``). Inputs are the
@@ -45,6 +49,8 @@ from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
 #: The user chose one constant of the film process (2026-11-05); a per-roll
 #: measurement that ignores scene colour is follow-up work.
 ECN2_SLOPE_FACTORS = (1.006, 1.0, 1.544)
+#: The frame warning when the film base needs more than ``MAX_LIFT``.
+FAR_FROM_GREY_LINE = "the film base is too far from Nikon's grey line"
 #: Daylight on tungsten-balanced film, in log exposure, red, green, blue:
 #: Kodak's 500T layer shift, D55 against 3200K, undone. Tungsten light on
 #: daylight-balanced film takes the opposite.
@@ -129,7 +135,8 @@ def moves(correction: ProcessCorrection, master, templates, builder_base) -> Tup
 
     ``moved[c]`` is channel c's new density above film base for each sampled
     density above film base. ``builder_base`` is the roll film base in the
-    builder's density scale.
+    builder's density scale. A lift past ``MAX_LIFT`` stops at ``MAX_LIFT``
+    (``fit_warning``); some of ``moved`` is then thinner than the scan.
     """
     curves = NikonCurves(master, templates)
     builder_base = np.asarray(builder_base, dtype=np.float64).reshape(3)
@@ -145,13 +152,21 @@ def moves(correction: ProcessCorrection, master, templates, builder_base) -> Tup
     lift = 0.0
     if margin(0.0) < 0.0:
         if margin(MAX_LIFT) < 0.0:
-            raise ValueError("the film base is too far from Nikon's grey line")
+            return grid, moved_for(MAX_LIFT), MAX_LIFT
         low, high = 0.0, MAX_LIFT
         for _ in range(40):
             middle = 0.5 * (low + high)
             low, high = (low, middle) if margin(middle) >= 0.0 else (middle, high)
         lift = high
     return grid, moved_for(lift), lift
+
+
+def fit_warning(correction: ProcessCorrection, master, templates, builder_base):
+    """``FAR_FROM_GREY_LINE`` when the lift stops at ``MAX_LIFT``, else None."""
+    grid, moved, lift = moves(correction, master, templates, builder_base)
+    if lift >= MAX_LIFT and float(np.min(moved - grid)) < 0.0:
+        return FAR_FROM_GREY_LINE
+    return None
 
 
 def tables(correction: ProcessCorrection, master, templates, base_density, builder_base) -> np.ndarray:
@@ -186,7 +201,8 @@ def black_point(correction: ProcessCorrection, master, templates, builder_base) 
     """The moved film base in the builder's density scale: every frame's black."""
     builder_base = np.asarray(builder_base, dtype=np.float64).reshape(3)
     _grid, moved, _lift = moves(correction, master, templates, builder_base)
-    return tuple(float(v) for v in builder_base + moved[:, 0])
+    # The tables never make film base thinner (``tables``), so neither does black
+    return tuple(float(v) for v in builder_base + np.maximum(moved[:, 0], 0.0))
 
 
 def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
@@ -200,11 +216,13 @@ def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
 __all__ = [
     "DAYLIGHT_ON_TUNGSTEN",
     "ECN2_SLOPE_FACTORS",
+    "FAR_FROM_GREY_LINE",
     "FILM_TYPES",
     "LIGHTS",
     "ProcessCorrection",
     "TUNGSTEN_ON_DAYLIGHT",
     "black_point",
+    "fit_warning",
     "for_frame",
     "from_mapping",
     "moves",

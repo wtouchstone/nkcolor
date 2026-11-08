@@ -278,6 +278,8 @@ class LightVariant:
     meter_tables: Optional[np.ndarray]
     source_base: np.ndarray
     base_status: str = "roll"
+    #: A problem the conversion worked around, shown on the frame; None if none.
+    warning: Optional[str] = None
 
 
 class NikonEditSession:
@@ -604,6 +606,7 @@ class NikonEditSession:
         )
         source_tables = meter_tables = None
         roll_black = None
+        warning = None
         if path is not None or process is not None:
             assets = self.precalibration_builder.assets
             # The film base in the builder's density scale: start-up exposure
@@ -623,6 +626,9 @@ class NikonEditSession:
                 moved = grey_line_module.moves(path, assets.master, assets.templates, builder_base)[2]
                 roll_black = tuple(float(v) for v in builder_base + moved[:, 0])
         elif process is not None:
+            warning = process_correction.fit_warning(
+                process, assets.master, assets.templates, builder_base
+            )
             source_tables = process_correction.tables(
                 process, assets.master, assets.templates, source_base, builder_base
             )
@@ -674,9 +680,15 @@ class NikonEditSession:
             meter_tables=meter_tables,
             source_base=source_base,
             base_status=base_status,
+            warning=warning,
         )
         self._light_variant = variant
         return variant
+
+    def conversion_warning(self) -> Optional[str]:
+        """The roll conversion's frame warning, or None (``LightVariant``)."""
+        variant = self.light_variant()
+        return None if variant is None else variant.warning
 
     def builder_film_base(self) -> np.ndarray:
         """The film base in the builder's density scale (start-up exposure)."""

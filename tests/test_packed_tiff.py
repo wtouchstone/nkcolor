@@ -21,6 +21,7 @@ from nkcolor.packed_tiff import (
     pack_capture_tiff,
     pack_roll,
     read_packed_tiff,
+    reduce_packed_tiff,
     unpack_packed_tiff,
 )
 
@@ -252,6 +253,45 @@ def test_nikon_editor_reads_a_packed_tiff_directly(tmp_path):
     assert editor.bundle.path(editor.bundle.manifest["scan"]["file"]) == packed_path
     assert editor.full_source_shape == (8, 10, 3)
 
+
+def test_reduced_packed_tiff_averages_pixels_and_keeps_nikon_evidence(tmp_path):
+    roll = tmp_path / "source-roll"
+    roll.mkdir()
+    source_bundle = _capture(roll)
+    packed_path = tmp_path / "packed.tiff"
+    source = pack_capture_tiff(source_bundle.root, packed_path)
+
+    reduced = reduce_packed_tiff(packed_path, tmp_path / "reduced.tiff", 2)
+
+    full = tifffile.imread(packed_path).astype(np.uint32)
+    blocks = full[:8, :10].reshape(4, 2, 5, 2, 4).sum(axis=(1, 3))
+    assert np.array_equal(tifffile.imread(reduced.path), ((blocks + 2) // 4).astype(np.uint16))
+    assert reduced.capture_manifest["scan"]["shape"] == [4, 5, 4]
+    for name, data in source.files.items():
+        if name != "nikon-metadata/manifest.json":
+            assert reduced.files[name] == data
+    scan_file = reduced.capture_manifest["scan"]["file"]
+    assert reduced.capture_manifest["sha256"][scan_file] == reduced.descriptor["pixel_sha256"]
+    assert reduced.descriptor["reduced_from"] == {
+        "factor": 2,
+        "pixel_shape": [8, 10, 4],
+        "source_scan_sha256": source.capture_manifest["sha256"][scan_file],
+        "pixel_sha256": source.descriptor["pixel_sha256"],
+    }
+    editor = NikonEditSession(reduced.path, draft_size=4, display_size=4, editor_size=4)
+    assert editor.full_source_shape == (4, 5, 3)
+
+
+def test_reduced_packed_tiff_refuses_factor_one_and_existing_output(tmp_path):
+    roll = tmp_path / "source-roll"
+    roll.mkdir()
+    packed_path = tmp_path / "packed.tiff"
+    pack_capture_tiff(_capture(roll).root, packed_path)
+
+    with pytest.raises(ValueError, match="2 or more"):
+        reduce_packed_tiff(packed_path, tmp_path / "reduced.tiff", 1)
+    with pytest.raises(FileExistsError):
+        reduce_packed_tiff(packed_path, packed_path, 2)
 
 def test_packed_tiff_unpacks_as_a_verified_project_capture(tmp_path):
     source_roll = tmp_path / "source-roll"

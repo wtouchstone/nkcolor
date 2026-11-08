@@ -114,3 +114,35 @@ def test_an_edit_session_applies_the_correction_to_scan_and_meter():
         with_line.light_variant().source_base, with_line.builder_film_base(),
     )
     assert np.array_equal(with_line.light_variant().source_tables, expected)
+
+
+def test_a_film_base_past_the_largest_lift_warns_and_still_builds_tables():
+    # User direction, 2026-11-07: frame (001) of a 500T roll stopped with
+    # "the film base is too far from Nikon's grey line". Warn, still render.
+    correction = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS)
+    far = builder.DEFAULT_DENSITIES + np.array([0.0, 0.0, 1.5])
+    assert pc.fit_warning(correction, MASTER, TEMPLATES, ECN2_BASE) is None
+    assert pc.fit_warning(correction, MASTER, TEMPLATES, far) == pc.FAR_FROM_GREY_LINE
+
+    _grid, _moved, lift = pc.moves(correction, MASTER, TEMPLATES, far)
+    assert lift == grey_line.MAX_LIFT
+    tables = pc.tables(correction, MASTER, TEMPLATES, np.array([0.003, 0.05, 0.1]), far)
+    assert np.all(tables <= np.arange(65536))
+    # Black never sits below the film base
+    black = pc.black_point(correction, MASTER, TEMPLATES, far)
+    assert np.all(np.asarray(black) >= far - 1e-12)
+
+
+@pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
+def test_an_edit_session_reports_the_far_film_base_and_still_builds():
+    base = np.array([5.3, 5.7, 5.6])
+    correction = pc.for_frame("ecn2", False, "tungsten", "tungsten")
+    near = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, process=correction))
+    assert near.conversion_warning() is None
+    far = NikonEditSession(
+        CAPTURE,
+        roll_conversion=rn.RollConversion(base=base + np.array([0.0, 0.0, 1.5]), process=correction),
+    )
+    assert far.conversion_warning() == pc.FAR_FROM_GREY_LINE
+    model = far.precalibration_model(EditSettings.from_mapping({"cms": False}))
+    assert model.tables.shape[0] == 3
