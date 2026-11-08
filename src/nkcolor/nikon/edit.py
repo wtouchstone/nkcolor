@@ -675,9 +675,15 @@ class NikonEditSession:
             # roll axis. The frame's thinnest pixel cancelled most of that
             # (user report, 2026-10-30: a frame 1.87 EV over showed the same
             # black and white points as the 0 EV frame).
-            reference = (meter_base + _film_base_move(
-                source_base, source_tables, meter_base, meter_tables
-            )).astype(np.float32)
+            # The black point is computed, so it never clips: start there when
+            # it exists (frame 039 of the Berlin 500T roll clipped green film
+            # base in the scan and the meter alike, 2026-11-08)
+            move = (
+                _film_base_move(source_base, source_tables, meter_base, meter_tables)
+                if roll_black is None
+                else np.asarray(roll_black, dtype=np.float64) - builder_base
+            )
+            reference = (meter_base + move).astype(np.float32)
         key_parts = (context.key, "converted")
         if conversion is not None:
             key_parts += ("roll", conversion.fingerprint())
@@ -729,6 +735,8 @@ class NikonEditSession:
             np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
             / np.maximum(np.asarray(context.meter_exposures, dtype=np.float64), 1.0)
         )
+        if variant is not None and variant.context.roll_black is not None:
+            return np.asarray(variant.context.roll_black, dtype=np.float64)
         move = (
             np.zeros(3) if variant is None
             else _film_base_move(source_base, variant.source_tables, meter_base, variant.meter_tables)

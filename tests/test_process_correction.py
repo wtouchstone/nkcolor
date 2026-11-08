@@ -171,3 +171,23 @@ def test_the_density_axis_starts_at_the_black_when_the_meter_clips_film_base():
     variant = session.light_variant()
     black_in_meter = np.asarray(variant.context.roll_black) - meter + startup
     assert np.allclose(variant.context.reference, black_in_meter, atol=2e-3)
+
+
+@pytest.mark.skipif(not BERLIN_006.exists(), reason="the Berlin 500T roll is not present")
+def test_the_density_axis_starts_at_the_black_when_scan_and_meter_both_clip_film_base():
+    # 2026-11-08, frame 039 of the Berlin 500T roll: green film base clipped
+    # in the scan and the meter, so green's axis started 0.081 above black.
+    probe = NikonEditSession(BERLIN_006)
+    context = probe.frame_context
+    meter = np.log10(np.asarray(context.meter_exposures, dtype=np.float64))
+    captured = np.log10(np.asarray(context.captured_exposures, dtype=np.float64))
+    startup = np.log10(np.asarray(context.startup_exposures, dtype=np.float64))
+    scan_base = np.array([0.3, -0.1, 0.5])
+    roll_base = scan_base + captured
+    assert roll_base[1] - meter[1] < 0.0, "the meter clips green film base too"
+    correction = pc.for_frame("ecn2", False, "tungsten", "tungsten")
+    session = NikonEditSession(BERLIN_006, roll_conversion=rn.RollConversion(base=roll_base, process=correction))
+    variant = session.light_variant()
+    black_in_meter = np.asarray(variant.context.roll_black) - meter + startup
+    assert np.allclose(variant.context.reference, black_in_meter, atol=2e-3)
+    assert np.allclose(session.converted_builder_base(), variant.context.roll_black)
