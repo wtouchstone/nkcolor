@@ -874,6 +874,9 @@ class NikonEditSession:
         native = source.astype(np.float32) * source_scale
         native *= exposure_ratio.reshape(1, 1, 3)
         codes = np.clip(np.floor(native), 0, self.native_max).astype(np.uint16)
+        if self._is_identity(settings):
+            # No pre-calibration curves or matrix: no pre-calibration code runs
+            return codes
         corrected = self._correct(
             codes.astype(np.float32) / self.native_max,
             settings,

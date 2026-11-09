@@ -215,7 +215,9 @@ class PrecalibrationBuilder:
         def make_model() -> PrecalibrationModel:
             context = self.context
             meter_linear = context.meter_pixels.astype(np.float32) / FS16
-            corrected = correct_linear(
+            # Without pre-calibration curves or matrix, no pre-calibration
+            # code runs before Nikon's frame setup (user direction, 2026-11-09)
+            corrected = meter_linear if settings.is_identity else correct_linear(
                 meter_linear,
                 settings,
                 context.reference,
