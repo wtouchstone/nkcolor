@@ -653,6 +653,23 @@ class NikonEditSession:
             warning = process_correction.fit_warning(
                 process, assets.master, assets.templates, builder_base
             )
+            if warning is not None:
+                # The film base is too far from Nikon's grey line: render with
+                # Nikon's own inversion and mark the frame (user direction,
+                # 2026-11-09: "could not calibrate frame, falling back to
+                # Nikon inversion")
+                variant = LightVariant(
+                    context=context,
+                    builder=self.precalibration_builder,
+                    renderer=self.nikon_renderer,
+                    source_tables=None,
+                    meter_tables=None,
+                    source_base=source_base,
+                    base_status=base_status,
+                    warning=warning,
+                )
+                self._light_variant = variant
+                return variant
             source_tables = process_correction.tables(
                 process, assets.master, assets.templates, source_base, builder_base
             )

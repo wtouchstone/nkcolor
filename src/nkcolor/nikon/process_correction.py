@@ -50,7 +50,10 @@ from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
 #: measurement that ignores scene colour is follow-up work.
 ECN2_SLOPE_FACTORS = (1.006, 1.0, 1.544)
 #: The frame warning when the film base needs more than ``MAX_LIFT``.
-FAR_FROM_GREY_LINE = "the film base is too far from Nikon's grey line"
+#: Shown on a frame whose film base is too far from Nikon's grey line for the
+#: correction; the frame then renders with Nikon's own inversion (user
+#: direction, 2026-11-09).
+FAR_FROM_GREY_LINE = "Could not calibrate frame, falling back to Nikon inversion"
 #: Daylight on tungsten-balanced film, in log exposure, red, green, blue:
 #: Kodak's 500T layer shift, D55 against 3200K, undone. Tungsten light on
 #: daylight-balanced film takes the opposite.

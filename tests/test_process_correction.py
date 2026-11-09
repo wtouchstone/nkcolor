@@ -118,7 +118,8 @@ def test_an_edit_session_applies_the_correction_to_scan_and_meter():
 
 def test_a_film_base_past_the_largest_lift_warns_and_still_builds_tables():
     # User direction, 2026-11-07: frame (001) of a 500T roll stopped with
-    # "the film base is too far from Nikon's grey line". Warn, still render.
+    # "the film base is too far from Nikon's grey line". The warning, and the
+    # largest-step tables the correction would use.
     correction = pc.ProcessCorrection(film_base=True, factors=pc.ECN2_SLOPE_FACTORS)
     far = builder.DEFAULT_DENSITIES + np.array([0.0, 0.0, 1.5])
     assert pc.fit_warning(correction, MASTER, TEMPLATES, ECN2_BASE) is None
@@ -134,7 +135,7 @@ def test_a_film_base_past_the_largest_lift_warns_and_still_builds_tables():
 
 
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
-def test_an_edit_session_reports_the_far_film_base_and_still_builds():
+def test_an_edit_session_falls_back_to_nikon_for_a_far_film_base():
     base = np.array([5.3, 5.7, 5.6])
     correction = pc.for_frame("ecn2", False, "tungsten", "tungsten")
     near = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, process=correction))
@@ -144,6 +145,12 @@ def test_an_edit_session_reports_the_far_film_base_and_still_builds():
         roll_conversion=rn.RollConversion(base=base + np.array([0.0, 0.0, 1.5]), process=correction),
     )
     assert far.conversion_warning() == pc.FAR_FROM_GREY_LINE
+    # User direction, 2026-11-09: "could not calibrate frame, falling back to
+    # Nikon inversion". No correction tables; Nikon's own state renders it.
+    variant = far.light_variant()
+    assert variant.source_tables is None and variant.meter_tables is None
+    assert variant.context is far.frame_context
+    assert far.renderer_for(EditSettings.from_mapping({"cms": False})) is far.nikon_renderer
     model = far.precalibration_model(EditSettings.from_mapping({"cms": False}))
     assert model.tables.shape[0] == 3
 
