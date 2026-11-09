@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 from . import builder
 
@@ -23,6 +23,14 @@ SUPPORTED_LS8000_SCANNERS = (
     "LS8000",
     "SUPERCOOLSCAN8000ED",
 )
+# Nikon Scan's two negative film types: colour (0x20) and black and white
+# (0x21). Each meter method names the one nkscan metered with.
+NEGATIVE = "negative"
+MONOCHROME_NEGATIVE = "monochrome-negative"
+METER_METHOD_FILMS = {
+    "nikon-negative": NEGATIVE,
+    "nikon-monochrome-negative": MONOCHROME_NEGATIVE,
+}
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,7 @@ class ScannerPipeline:
     nikon_negative_meter_supported: bool
     analyzer_reference_shape: Tuple[int, int]
     analyzer_reference_rect: Tuple[int, int, int, int]
+    film: str = NEGATIVE
 
     def analyzer_exposure(self, startup, meter):
         if self.variant is builder.LS8000_BUILDER:
@@ -87,21 +96,54 @@ LS8000_PIPELINE = ScannerPipeline(
     analyzer_reference_shape=(558, 1494),
     analyzer_reference_rect=(56, 91, 501, 1402),
 )
+# Film type B&W (0x21) in LS5000.md3: the curve set at 0x100ce978 in place of
+# 0x100ce578. The analyzer, balance and tables are the same code. Nikon's CMS
+# for B&W uses another profile (NKLS5000_MN.icm), which nkcolor does not have.
+SMALL_SCANNER_MONOCHROME_PIPELINE = replace(
+    SMALL_SCANNER_PIPELINE,
+    name="LS-50/LS-5000 black and white negative",
+    characteristic_file="md3-resource-0x100CE978.bin",
+    characteristic_sha256=builder.MONOCHROME_RESOURCE_SHA256,
+    cms_supported=False,
+    film=MONOCHROME_NEGATIVE,
+)
 SCANNER_PIPELINES = (LS8000_PIPELINE, SMALL_SCANNER_PIPELINE)
+MONOCHROME_PIPELINES = {SMALL_SCANNER_PIPELINE.name: SMALL_SCANNER_MONOCHROME_PIPELINE}
 
 
-def scanner_pipeline(model: object) -> Optional[ScannerPipeline]:
+def scanner_pipeline(model: object, film: str = NEGATIVE) -> Optional[ScannerPipeline]:
+    """The verified pipeline for a scanner model and Nikon film type, or None."""
+    if film not in (NEGATIVE, MONOCHROME_NEGATIVE):
+        raise ValueError(f"unsupported film type: {film}")
     if model is None:
-        return SMALL_SCANNER_PIPELINE
-    compact = "".join(character for character in str(model).upper() if character.isalnum())
-    return next(
-        (
-            profile
-            for profile in SCANNER_PIPELINES
-            if any(alias in compact for alias in profile.aliases)
-        ),
-        None,
-    )
+        profile: Optional[ScannerPipeline] = SMALL_SCANNER_PIPELINE
+    else:
+        compact = "".join(character for character in str(model).upper() if character.isalnum())
+        profile = next(
+            (
+                profile
+                for profile in SCANNER_PIPELINES
+                if any(alias in compact for alias in profile.aliases)
+            ),
+            None,
+        )
+    if profile is None or film == NEGATIVE:
+        return profile
+    return MONOCHROME_PIPELINES.get(profile.name)
+
+
+def capture_film(manifest: Mapping[str, object]) -> str:
+    """The Nikon film type a capture was metered as. Older captures are colour."""
+    meter = manifest.get("meter")
+    method = meter.get("method") if isinstance(meter, Mapping) else None
+    return METER_METHOD_FILMS.get(method, NEGATIVE)
+
+
+def capture_pipeline(manifest: Mapping[str, object]) -> Optional[ScannerPipeline]:
+    """The verified pipeline for one capture: its scanner and its film type."""
+    scanner = manifest.get("scanner")
+    model = scanner.get("model") if isinstance(scanner, Mapping) else None
+    return scanner_pipeline(model, capture_film(manifest))
 
 
 def supports_scanner_model(model: object) -> bool:
@@ -113,6 +155,6 @@ def supports_cms_model(model: object) -> bool:
     return bool(profile and profile.cms_supported)
 
 
-def supports_nikon_negative_meter(model: object) -> bool:
-    profile = scanner_pipeline(model)
+def supports_nikon_negative_meter(model: object, film: str = NEGATIVE) -> bool:
+    profile = scanner_pipeline(model, film)
     return bool(profile and profile.nikon_negative_meter_supported)

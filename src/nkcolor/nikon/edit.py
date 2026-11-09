@@ -58,7 +58,7 @@ from . import roll_negative
 _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
 from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, correct_linear
-from .profiles import CHANNELS, FS16
+from .profiles import CHANNELS, FS16, NEGATIVE
 
 #: One read of a scan file from disk at a time (performance trace,
 #: 2026-11-05): several thumbnails read different scans at once and the
@@ -610,6 +610,9 @@ class NikonEditSession:
         otherwise from this frame's uncropped scan. The meter image gets the
         same conversion in its own exposure coordinate, so Nikon builds its
         tables from it.
+
+        A black and white negative gets no conversion: the film base, process
+        and grey line tables are built on Nikon's colour negative curve set.
         """
         conversion = getattr(self, "roll_conversion", None)
         path = None if conversion is None else conversion.grey_line
@@ -619,6 +622,8 @@ class NikonEditSession:
         roll_base = None if conversion is None else np.asarray(conversion.base, dtype=np.float64)
         has_roll_base = roll_base is not None and bool(np.any(np.isfinite(roll_base)))
         if path is None and process is None and not has_roll_base:
+            return None
+        if self.frame_context.profile.film != NEGATIVE:
             return None
         if self._light_variant is not None:
             return self._light_variant

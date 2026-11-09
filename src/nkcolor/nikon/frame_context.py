@@ -16,7 +16,7 @@ import tifffile
 from nkcolor.capture import CaptureBundle
 from . import builder
 from .assets import DEFAULT_ASSET_CACHE, NikonAssetCache, NikonAssets
-from .profiles import CHANNELS, FS16, ScannerPipeline, scanner_pipeline
+from .profiles import CHANNELS, FS16, ScannerPipeline, capture_film, capture_pipeline
 
 
 def _readonly(value: np.ndarray, dtype=None) -> np.ndarray:
@@ -152,10 +152,11 @@ class NikonFrameContext:
     ) -> "NikonFrameContext":
         scan = bundle.manifest["scan"]
         native_bits = int(scan["native_bits"])
-        profile = scanner_pipeline(bundle.manifest["scanner"].get("model"))
+        profile = capture_pipeline(bundle.manifest)
         if profile is None:
             model = bundle.manifest["scanner"].get("model")
-            raise ValueError(f"the current Nikon builder does not support {model}")
+            film = capture_film(bundle.manifest)
+            raise ValueError(f"the current Nikon builder does not support {model} for film type {film}")
         exposure_dtype = (
             np.float64 if profile.variant is builder.LS8000_BUILDER else np.float32
         )

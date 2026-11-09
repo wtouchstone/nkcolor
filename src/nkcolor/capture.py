@@ -86,7 +86,8 @@ def parse_meter_record(path: Path) -> Dict[str, object]:
             )
     if startup is None or selected is None or not passes:
         raise ValueError(f"incomplete nkscan meter record: {path}")
-    if method not in ("generic", "nikon-negative"):
+    # nikon-monochrome-negative: Nikon's rule with its black and white curve set
+    if method not in ("generic", "nikon-negative", "nikon-monochrome-negative"):
         raise ValueError(f"unsupported meter method: {method}")
     record: Dict[str, object] = {
         "method": method,
@@ -462,6 +463,7 @@ def package_nkscan_frame(
     # Import here because the Nikon pipeline also reads CaptureBundle.
     from nkcolor.nikon.pipeline import scanner_pipeline
 
+    # Both film types share the analyzer rectangle
     profile = scanner_pipeline(scanner_model)
     if profile is None:
         analyzer_rect = [50, 36, 375, 245]

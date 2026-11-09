@@ -7,7 +7,10 @@ Addresses in ``LS5000.md3``:
 * ``0x100100d0`` builds six 65,536-bin histograms and returns 12 limits.
 * ``0x1000f470`` evaluates one 32-point characteristic table.
 * ``0x100126f3`` converts the balanced high limits into full-scan exposure.
-* ``0x100ce578`` is the 1,024-byte characteristic resource.
+* ``0x100ce578`` is the 1,024-byte characteristic resource (colour negative,
+  film type ``0x20``). ``0x100ce978`` is the black and white negative set
+  (film type ``0x21``), chosen at ``0x1003c647``. The rest of the code is the
+  same for both.
 
 * ``0x10010950`` balances the three characteristic tables.
 * ``0x10010b20`` selects the output range and contrast.
@@ -42,6 +45,8 @@ DEFAULT_DENSITIES = np.array([0.316, 0.737, 0.886], dtype=np.float64)
 
 RESOURCE_SIZE = 0x400
 RESOURCE_SHA256 = "cd934185df496f071d307ba4f96a2a2b6ac31c3c85efc62a7fa1e3216fdba70c"
+# LS5000.md3:0x100ce978, the black and white negative characteristic resource
+MONOCHROME_RESOURCE_SHA256 = "763800aa4a0eec2e64eaba15917ffbcdec709f45193363100935c07c9713bc0a"
 FIXED_OUTPUT_TABLE_SIZE = 65536 * 2
 FIXED_OUTPUT_TABLE_SHA256 = (
     "28572aea94aa7fbddbd9cd978865f39ff144a37871f2d3498595fc894b6ba1fc"
@@ -413,7 +418,11 @@ def load_characteristic_resource(
     path: Path,
     expected_sha256: str = RESOURCE_SHA256,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Load the four 32-double tables stored at ``LS5000.md3:0x100ce578``."""
+    """Load the four 32-double tables of a characteristic resource.
+
+    ``LS5000.md3:0x100ce578`` (colour negative) and ``0x100ce978`` (black and
+    white negative) have this layout.
+    """
     data = Path(path).read_bytes()
     if len(data) != RESOURCE_SIZE:
         raise ValueError(f"expected {RESOURCE_SIZE} bytes, got {len(data)}")

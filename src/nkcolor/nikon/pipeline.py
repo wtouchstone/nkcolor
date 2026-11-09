@@ -21,11 +21,17 @@ from .profiles import (
     FS14,
     FS16,
     LS8000_PIPELINE,
+    METER_METHOD_FILMS,
+    MONOCHROME_NEGATIVE,
+    NEGATIVE,
+    SMALL_SCANNER_MONOCHROME_PIPELINE,
     SCANNER_PIPELINES,
     SMALL_SCANNER_PIPELINE,
     SUPPORTED_LS8000_SCANNERS,
     SUPPORTED_SMALL_FILM_SCANNERS,
     ScannerPipeline,
+    capture_film,
+    capture_pipeline,
     scanner_pipeline,
     supports_cms_model,
     supports_nikon_negative_meter,
@@ -42,7 +48,10 @@ def has_complete_nikon_evidence(manifest: Dict[str, object]) -> bool:
     if isinstance(manifest.get("nikon_builder"), dict):
         return True
     meter = manifest.get("meter", {})
-    return isinstance(meter, dict) and meter.get("method") == "nikon-negative"
+    if not isinstance(meter, dict) or meter.get("method") not in METER_METHOD_FILMS:
+        return False
+    # A black and white negative needs a scanner whose B&W path is ported
+    return capture_pipeline(manifest) is not None
 
 
 def _triple(values: Dict[str, int]) -> np.ndarray:
@@ -171,9 +180,10 @@ def _tables(
     input_bits: int = 14,
 ) -> Tuple[builder.BuilderParameters, np.ndarray]:
     model = bundle.manifest["scanner"].get("model")
-    profile = scanner_pipeline(model)
+    profile = capture_pipeline(bundle.manifest)
     if profile is None:
-        raise ValueError(f"the current Nikon builder does not support {model}")
+        film = capture_film(bundle.manifest)
+        raise ValueError(f"the current Nikon builder does not support {model} for film type {film}")
     captured_builder = bundle.manifest.get("nikon_builder")
     if isinstance(captured_builder, dict):
         return _tables_from_builder_capture(
@@ -250,15 +260,13 @@ def render_capture(
     device16 = np.rint(device.astype(np.float64) * FS16 / native_max).astype(np.uint16)
     cms_off = _gamma_lut()[device16]
 
+    profile = capture_pipeline(bundle.manifest)
     if cms == "off":
         output = cms_off
-    elif cms == "nikon-srgb" and supports_cms_model(model):
-        profile = scanner_pipeline(model)
-        if profile is None:
-            raise ValueError(f"the current Nikon builder does not support {model}")
+    elif cms == "nikon-srgb" and profile is not None and profile.cms_supported:
         output = NikonCML4(profile=profile.cml4_profile).apply(cms_off)
     elif cms == "nikon-srgb":
-        raise ValueError(f"Nikon CMS is not verified for {model}")
+        raise ValueError(f"Nikon CMS is not verified for {model} ({capture_film(bundle.manifest)})")
     else:
         raise ValueError("cms must be 'off' or 'nikon-srgb'")
 
