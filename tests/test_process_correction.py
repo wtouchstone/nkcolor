@@ -198,3 +198,21 @@ def test_the_density_axis_starts_at_the_black_when_scan_and_meter_both_clip_film
     black_in_meter = np.asarray(variant.context.roll_black) - meter + startup
     assert np.allclose(variant.context.reference, black_in_meter, atol=2e-3)
     assert np.allclose(session.converted_builder_base(), variant.context.roll_black)
+
+
+def test_the_chart_light_change_is_against_the_films_own_light():
+    """User direction (2026-11-09): test charts shot in tungsten, sunlight,
+    flash or overcast. Kodak's 500T layer sensitivities give the changes."""
+    assert pc.chart_light_change("tungsten", "daylight") == pc.TUNGSTEN_ON_DAYLIGHT
+    assert pc.chart_light_change("sunlight", "tungsten") == pc.DAYLIGHT_ON_TUNGSTEN
+    assert pc.chart_light_change("tungsten", "tungsten") == (0.0, 0.0, 0.0)
+    assert pc.chart_light_change("sunlight", "daylight") == (0.0, 0.0, 0.0)
+    flash = pc.chart_light_change("flash", "daylight")
+    overcast = pc.chart_light_change("overcast", "daylight")
+    # Bluer than sunlight, overcast more than flash
+    assert flash[0] < 0.0 < flash[2]
+    assert overcast[0] < flash[0] and overcast[2] > flash[2]
+    with pytest.raises(ValueError):
+        pc.chart_light_change("moonlight", "daylight")
+    with pytest.raises(ValueError):
+        pc.chart_light_change("flash", "fluorescent")

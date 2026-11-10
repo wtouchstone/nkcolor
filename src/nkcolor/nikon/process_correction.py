@@ -62,6 +62,33 @@ TUNGSTEN_ON_DAYLIGHT = tuple(-v for v in DAYLIGHT_ON_TUNGSTEN)
 
 FILM_TYPES = ("c41", "ecn2")
 LIGHTS = ("daylight", "tungsten")
+#: The lights a roll's test charts can be shot in (user direction,
+#: 2026-11-09: "tungsten, sunlight, flash, overcast").
+CHART_LIGHTS = ("tungsten", "sunlight", "flash", "overcast")
+#: Each light's exposure change against sunlight, in log exposure, red,
+#: green, blue, relative to green: Kodak's 500T layer sensitivities under a
+#: 3200K blackbody, D55, and the CIE daylight spectra at 6000K (flash) and
+#: 7000K (overcast). ``tools/compute_light_shift.py`` in the workspace
+#: reproduces them. Tungsten is the opposite of ``DAYLIGHT_ON_TUNGSTEN``.
+LIGHT_CHANGE = {
+    "tungsten": TUNGSTEN_ON_DAYLIGHT,
+    "sunlight": (0.0, 0.0, 0.0),
+    "flash": (-0.026, 0.0, 0.045),
+    "overcast": (-0.064, 0.0, 0.115),
+}
+#: The light each film balance is made for.
+BALANCE_LIGHT = {"daylight": "sunlight", "tungsten": "tungsten"}
+
+
+def chart_light_change(chart_light: str, balance: str) -> Tuple[float, float, float]:
+    """The exposure change the charts' light gave each layer, against the
+    light the film is balanced for, in log exposure (red, green, blue)."""
+    if chart_light not in CHART_LIGHTS:
+        raise ValueError("the test chart light must be tungsten, sunlight, flash or overcast")
+    if balance not in LIGHTS:
+        raise ValueError("the film balance must be daylight or tungsten")
+    own = LIGHT_CHANGE[BALANCE_LIGHT[balance]]
+    return tuple(float(a - b) for a, b in zip(LIGHT_CHANGE[chart_light], own))
 
 
 @dataclass(frozen=True)
@@ -217,14 +244,18 @@ def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
 
 
 __all__ = [
+    "BALANCE_LIGHT",
+    "CHART_LIGHTS",
     "DAYLIGHT_ON_TUNGSTEN",
     "ECN2_SLOPE_FACTORS",
     "FAR_FROM_GREY_LINE",
     "FILM_TYPES",
     "LIGHTS",
+    "LIGHT_CHANGE",
     "ProcessCorrection",
     "TUNGSTEN_ON_DAYLIGHT",
     "black_point",
+    "chart_light_change",
     "fit_warning",
     "for_frame",
     "from_mapping",

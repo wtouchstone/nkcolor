@@ -237,3 +237,41 @@ def test_a_grey_on_nikons_line_rises_at_each_curves_rate():
     readings = np.array([curves.exposure(c, base[c] + line[c]) for c in range(3)])
     assert np.allclose(readings, readings[1], atol=1e-9)
     assert line[0, -1] < green[-1] < line[2, -1]
+
+
+def test_charts_shot_in_another_light_keep_that_lights_change():
+    """User direction (2026-11-09): "test charts shot in" tungsten, sunlight,
+    flash or overcast. A grey in the film's own light goes on the line; the
+    chart's grey keeps its light's change, as a gain above film base."""
+    from dataclasses import replace
+    from nkcolor.nikon import process_correction as pc
+
+    plain = grey_line.fit_path(_cross_processed())
+    light = pc.chart_light_change("tungsten", "daylight")
+    lit = replace(plain, light=light)
+    green, _measured, moved, lift = grey_line.moves(lit, MASTER, TEMPLATES, BASE)
+    exposures = np.stack([CURVES.exposure(c, moved[c] + BASE[c]) for c in range(3)])
+    start = CURVES.exposure(1, BASE[1]) + lift
+    # Film base stays on the line
+    assert np.allclose(exposures[:, 0], exposures[1, 0], atol=1e-6)
+    # Above it, each channel has the light's gain over green
+    dense = exposures[:, green > 0.5] - start
+    gain = np.log10(10.0 ** dense - 1.0) - np.log10(10.0 ** dense[1] - 1.0)
+    for c in (0, 2):
+        assert np.allclose(gain[c], light[c], atol=1e-6)
+    # No channel gets thinner, so no code clips
+    assert np.all(moved >= _measured - 1e-9)
+
+
+def test_the_chart_light_is_saved_with_the_path_only_when_set():
+    from dataclasses import replace
+
+    plain = grey_line.fit_path(_cross_processed())
+    assert "light" not in plain.to_mapping()
+    lit = replace(plain, light=(0.213, 0.0, -0.291))
+    assert grey_line.GreyPath.from_mapping(lit.to_mapping()) == lit
+    base = np.array([1.0, 1.1, 1.2])
+    first = rn.RollConversion(base=base, grey_line=plain).fingerprint()
+    assert rn.RollConversion(base=base, grey_line=lit).fingerprint() != first
+    with pytest.raises(ValueError):
+        grey_line.GreyPath.from_mapping({**plain.to_mapping(), "light": [0.0, float("nan"), 0.0]})

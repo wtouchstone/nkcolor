@@ -32,7 +32,11 @@ population the path runs straight from the black patch to film base.
 
 The transform. A measured density above film base is read as the green of
 the grey that has it, and moves to that grey's density on Nikon's grey line.
-Green keeps its exposure. Then all three channels move by one shared step of
+Green keeps its exposure. When the charts were shot in another light than
+the film is balanced for (user direction, 2026-11-09: "test charts shot
+in"), a grey in the film's own light goes on the line, and the chart's grey
+keeps its light's exposure change (``light``), as a gain above film base,
+the same way ``process_correction`` applies a frame's light. Then all three channels move by one shared step of
 exposure (``lift``): the smallest step that makes no channel thinner
 anywhere. A thinner density raises codes past full scale and clips, and
 Nikon then reads a clipped black point (frame 021, 2026-10-30). One shared
@@ -72,7 +76,10 @@ class GreyPath:
     patches. ``black`` and ``white`` are the green of the thinnest and the
     densest patch. ``toe_green``, ``toe_red``, ``toe_blue``: the roll's
     population path below the black patch, as red and blue minus green at
-    each green; empty when there is none.
+    each green; empty when there is none. ``light``: the exposure change the
+    charts' light gave each channel against the film's own light, in log
+    exposure (``process_correction.chart_light_change``); zero when the
+    charts were shot in the film's own light.
     """
 
     red: Tuple[float, float]
@@ -83,6 +90,7 @@ class GreyPath:
     toe_green: Tuple[float, ...] = ()
     toe_red: Tuple[float, ...] = ()
     toe_blue: Tuple[float, ...] = ()
+    light: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def line(self, channel: int) -> Tuple[float, float]:
         if channel == 1:
@@ -123,6 +131,9 @@ class GreyPath:
                 "red": [float(v) for v in self.toe_red],
                 "blue": [float(v) for v in self.toe_blue],
             }
+        # Only when set, so saved paths and render caches keep their keys
+        if any(self.light):
+            value["light"] = [float(v) for v in self.light]
         return value
 
     @classmethod
@@ -137,6 +148,7 @@ class GreyPath:
             toe_green=tuple(float(v) for v in toe.get("green", ())),
             toe_red=tuple(float(v) for v in toe.get("red", ())),
             toe_blue=tuple(float(v) for v in toe.get("blue", ())),
+            light=tuple(float(v) for v in value.get("light", (0.0, 0.0, 0.0))),
         )
         _check(path)
         return path
@@ -146,6 +158,8 @@ def _check(path: GreyPath) -> None:
     values = (*path.red, *path.blue, path.black, path.white)
     if not all(np.isfinite(values)):
         raise ValueError("the grey path must be finite")
+    if len(path.light) != 3 or not all(np.isfinite(path.light)):
+        raise ValueError("the chart light needs three finite values")
     if path.black <= 0.0:
         raise ValueError("a grey patch is thinner than the film base")
     if path.white - path.black < MIN_GREEN_RANGE:
@@ -268,7 +282,15 @@ def _moved(path: GreyPath, curves: NikonCurves, builder_base: np.ndarray, lift: 
     """Each channel's density above film base on Nikon's grey line, per green."""
     green = _grid()
     exposure = curves.exposure(1, green + builder_base[1]) + lift
-    return np.stack([curves.density(c, exposure) - builder_base[c] for c in range(3)])
+    start = curves.exposure(1, builder_base[1]) + lift
+    rows = []
+    for c in range(3):
+        y = exposure
+        if path.light[c]:
+            # The chart's grey keeps its light's change above film base; film base stays put
+            y = start + np.log10(1.0 + (10.0 ** (exposure - start) - 1.0) * 10.0 ** path.light[c])
+        rows.append(curves.density(c, y) - builder_base[c])
+    return np.stack(rows)
 
 
 def lift_for(path: GreyPath, curves: NikonCurves, builder_base) -> float:
