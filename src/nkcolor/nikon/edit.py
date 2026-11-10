@@ -50,6 +50,7 @@ from .inversion import NikonRenderer
 from .lookup import apply_rgb_tables_python
 from . import grey_line as grey_line_module
 from . import light_conversion
+from . import ls5000_black
 from . import process_correction
 from . import roll_negative
 
@@ -203,6 +204,9 @@ class EditSettings:
     # The builder's red and blue balance shifts when the user turns Nikon's
     # colour balance off (user request, 2026-11-02). None runs Nikon's own.
     inversion_balance: Optional[Tuple[float, float]] = None
+    # Not Nikon's: the LS-5000 black rules on an LS-8000 frame, one of
+    # ``ls5000_black.MODES`` (user request, 2026-11-10). "off" runs Nikon's own.
+    ls5000_black: str = ls5000_black.OFF
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
@@ -258,6 +262,7 @@ class EditSettings:
             enhancement=EnhancementSettings.from_mapping(data.get("enhancement")),
             infrared_dust=infrared_dust,
             inversion_balance=inversion_balance,
+            ls5000_black=ls5000_black.mode_from_mapping(data.get("ls5000_black")),
         )
 
 
@@ -448,6 +453,7 @@ class NikonEditSession:
         self.build_cache = self.precalibration_builder.cache
         self.highlight_recovery_cache = NikonBuildCache(capacity=4)
         self._light_variant: Optional[LightVariant] = None
+        self._ls5000_builders: Dict[Tuple[int, str], Tuple[PrecalibrationBuilder, PrecalibrationBuilder]] = {}
 
     @property
     def meter_linear(self) -> np.ndarray:
@@ -570,6 +576,7 @@ class NikonEditSession:
         """Replace the roll film base and grey line, and drop converted state."""
         self.roll_conversion = conversion
         self._light_variant = None
+        self._ls5000_builders = {}
         self._absolute_density_bounds = None
         # The highlight white point is measured on the converted pixels
         self.highlight_recovery_cache = NikonBuildCache(capacity=4)
@@ -792,7 +799,35 @@ class NikonEditSession:
         """Build Nikon's tables for these settings, including the light state."""
         variant = self.light_variant()
         builder_ = self.precalibration_builder if variant is None else variant.builder
-        return builder_.build(settings)
+        return self._ls5000_black_builder(builder_, settings).build(settings)
+
+    @property
+    def ls5000_black_applies(self) -> bool:
+        """Whether the LS-5000 black setting changes this frame (LS-8000 only)."""
+        return ls5000_black.applies(self.frame_context.profile)
+
+    def _ls5000_black_builder(
+        self, base: PrecalibrationBuilder, settings: EditSettings
+    ) -> PrecalibrationBuilder:
+        """``base``, or a builder with the LS-5000 black rules when they apply.
+
+        The feature builder is made once for each base builder and mode. Off,
+        or on a scanner other than the LS-8000, ``base`` builds Nikon's tables.
+        """
+        mode = ls5000_black.active_mode(
+            base.context.profile, getattr(settings, "ls5000_black", ls5000_black.OFF)
+        )
+        if mode == ls5000_black.OFF:
+            return base
+        builders = getattr(self, "_ls5000_builders", None)
+        if builders is None:
+            builders = self._ls5000_builders = {}
+        key = (id(base), mode)
+        cached = builders.get(key)
+        if cached is None or cached[0] is not base:
+            cached = (base, ls5000_black.precalibration_builder(base.context, mode))
+            builders[key] = cached
+        return cached[1]
 
     def analysis_rectangle(self, settings: EditSettings) -> Tuple[int, int, int, int]:
         """Return the selected meter rectangle in Nikon's inclusive coordinates."""
@@ -945,6 +980,9 @@ class NikonEditSession:
             settings.infrared_dust,
             normalized_bounds,
         )
+        if settings.ls5000_black != ls5000_black.OFF:
+            # Only an active setting extends the key, so older keys stay the same.
+            key += (settings.ls5000_black,)
         value, _cached = self.highlight_recovery_cache.get_or_build(
             key,
             lambda: self._highlight_headroom(
