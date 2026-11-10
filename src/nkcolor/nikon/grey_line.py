@@ -16,7 +16,14 @@ density scale, channel ``c`` has density ``x_c(y)`` for one ``y``.
 
 The measured grey path. Chart grey patches are read as density above the
 roll's film base, scanner exposure adjusted (``roll_negative``). Red and
-blue are straight lines against green across the patches. Film base, the
+blue follow a bending line against green across the patches (user
+direction, 2026-11-09: "okay do the bendy line"): a cubic when the chart
+has at least 6 greys, a quadratic from 4, a straight line below that, and
+one degree less whenever the line would turn back between the patches.
+Held out one frame at a time, the cubic missed the greys by 0.010-0.029
+density on 5 chart rolls and the Fuji 400 marks, against 0.011-0.042 for a
+straight line (``diagnostics/grey-path-bend`` in the workspace). Past the
+densest patch the line runs straight at its end slope. Film base, the
 black point, is 0 in every channel.
 
 The toe. The chart's darkest patch sits 0.6 green density above film base;
@@ -65,6 +72,8 @@ MAX_LIFT = 2.0
 MIN_GREEN_RANGE = 0.05
 #: Below this green density above film base the toe runs straight to film base.
 TOE_RAMP = 0.04
+#: The most bends: a cubic. Each degree needs 2 more patches than the last.
+MAX_DEGREE = 3
 CHANNELS = ("red", "green", "blue")
 
 
@@ -72,8 +81,9 @@ CHANNELS = ("red", "green", "blue")
 class GreyPath:
     """A roll's measured grey path, as density above its film base.
 
-    ``red`` and ``blue`` are (slope, offset) against green across the grey
-    patches. ``black`` and ``white`` are the green of the thinnest and the
+    ``red`` and ``blue`` are polynomial coefficients against green across
+    the grey patches, highest power first: (slope, offset) is a straight
+    line, and a cubic has 4. ``black`` and ``white`` are the green of the thinnest and the
     densest patch. ``toe_green``, ``toe_red``, ``toe_blue``: the roll's
     population path below the black patch, as red and blue minus green at
     each green; empty when there is none. ``light``: the exposure change the
@@ -97,12 +107,21 @@ class GreyPath:
             return 1.0, 0.0
         return self.red if channel == 0 else self.blue
 
+    def chart(self, channel: int, green) -> np.ndarray:
+        """The patches' line: bending between the patches, straight at its
+        end slope past the densest one."""
+        coefficients = np.asarray(self.line(channel), dtype=np.float64)
+        green = np.asarray(green, dtype=np.float64)
+        inside = np.polyval(coefficients, np.clip(green, self.black, self.white))
+        slope = np.polyval(np.polyder(coefficients), self.white)
+        above = np.polyval(coefficients, self.white) + slope * (green - self.white)
+        return np.where(green > self.white, above, inside)
+
     def measured(self, channel: int, green) -> np.ndarray:
         """Channel density above film base of the grey with this green."""
         green = np.asarray(green, dtype=np.float64)
-        slope, offset = self.line(channel)
-        at_black = slope * self.black + offset
-        chart = np.where(green >= self.black, slope * green + offset, green * at_black / self.black)
+        at_black = float(np.polyval(self.line(channel), self.black))
+        chart = np.where(green >= self.black, self.chart(channel, green), green * at_black / self.black)
         if channel == 1 or not self.toe_green:
             return chart
         toe = np.asarray(self.toe_red if channel == 0 else self.toe_blue, dtype=np.float64)
@@ -164,8 +183,12 @@ def _check(path: GreyPath) -> None:
         raise ValueError("a grey patch is thinner than the film base")
     if path.white - path.black < MIN_GREEN_RANGE:
         raise ValueError("the grey patches need different densities")
-    for slope, offset in (path.red, path.blue):
-        if slope <= 0.0 or slope * path.black + offset <= 0.0:
+    patches = np.linspace(path.black, path.white, 64)
+    for coefficients in (path.red, path.blue):
+        if not 2 <= len(coefficients) <= MAX_DEGREE + 1:
+            raise ValueError("the grey path needs a straight, quadratic or cubic line")
+        rising = np.polyval(np.polyder(np.asarray(coefficients, dtype=np.float64)), patches) > 0.0
+        if not rising.all() or np.polyval(coefficients, path.black) <= 0.0:
             raise ValueError("the grey patches do not rise together in every channel")
     if path.toe_green:
         sizes = {len(path.toe_green), len(path.toe_red), len(path.toe_blue)}
@@ -193,12 +216,25 @@ def fit_path(greys: Sequence[Sequence[float]], toe=None) -> GreyPath:
     if len(points) < 2:
         raise ValueError("mark at least two grey patches")
     green = points[:, 1]
-    lines = {c: tuple(float(v) for v in np.polyfit(green, points[:, c], 1)) for c in (0, 2)}
-    path = GreyPath(
-        red=lines[0], blue=lines[2],
-        black=float(green.min()), white=float(green.max()), patches=len(points),
-    )
-    _check(path)
+    distinct = len(np.unique(np.round(green, 4)))
+    # A degree needs 2 more patches than the one below it, and distinct greens
+    top = max(1, min(MAX_DEGREE, (len(points) - 2) // 2 + 1 if len(points) >= 4 else 1, distinct - 1))
+    path = None
+    for degree in range(top, 0, -1):
+        lines = {c: tuple(float(v) for v in np.polyfit(green, points[:, c], degree)) for c in (0, 2)}
+        candidate = GreyPath(
+            red=lines[0], blue=lines[2],
+            black=float(green.min()), white=float(green.max()), patches=len(points),
+        )
+        try:
+            _check(candidate)
+        except ValueError:
+            # A line that turns back drops a degree; the straight line reports its own fault
+            if degree == 1:
+                raise
+            continue
+        path = candidate
+        break
     if toe is not None:
         tg, tr, tb = (np.asarray(v, dtype=np.float64).reshape(-1) for v in toe)
         keep = tg <= path.black + 0.1
@@ -359,12 +395,20 @@ def tables(path: GreyPath, master, templates, base_density, builder_base) -> np.
     return result
 
 
+def _chord(path: GreyPath, channel: int) -> list:
+    """(slope, offset, 0) of the straight line from the thinnest to the densest patch."""
+    low, high = (float(np.polyval(path.line(channel), g)) for g in (path.black, path.white))
+    slope = (high - low) / (path.white - path.black)
+    return [slope, low - slope * path.black, 0.0]
+
+
 def summary(path: GreyPath, master, templates, builder_base, *, samples: int = 12) -> dict:
     """What the transform does across the grey patches, for the user.
 
     ``green``, ``red``, ``blue``: the measured grey path. ``adjustments``:
     the density each channel moves there. ``lines``: each measured channel
-    against green as (slope, offset, 0). ``nikon_lines``: Nikon's slope of
+    against green as (slope, offset, 0), the straight line from the thinnest
+    to the densest patch. ``nikon_lines``: Nikon's slope of
     each channel over green's. ``base_move``: the film base move per channel.
     """
     green, measured, moved, lift = moves(path, master, templates, builder_base)
@@ -383,8 +427,9 @@ def summary(path: GreyPath, master, templates, builder_base, *, samples: int = 1
         "share": [1.0 / samples] * samples,
         "adjustments": {name: [float(v) for v in adjustments[name]] for name in CHANNELS},
         "lines": {
-            "red": [float(path.red[0]), float(path.red[1]), 0.0],
-            "blue": [float(path.blue[0]), float(path.blue[1]), 0.0],
+            # The straight line from the thinnest to the densest patch
+            "red": _chord(path, 0),
+            "blue": _chord(path, 2),
         },
         "nikon_lines": {
             "red": float(curves.slopes[0] / curves.slopes[1]),

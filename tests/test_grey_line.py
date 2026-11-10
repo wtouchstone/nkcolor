@@ -275,3 +275,56 @@ def test_the_chart_light_is_saved_with_the_path_only_when_set():
     assert rn.RollConversion(base=base, grey_line=lit).fingerprint() != first
     with pytest.raises(ValueError):
         grey_line.GreyPath.from_mapping({**plain.to_mapping(), "light": [0.0, float("nan"), 0.0]})
+
+
+def _bending():
+    # Shaped like the Fuji 400 5 minute greys (2026-11-09): red's step over
+    # green shrinks toward the dense end, blue's grows a little
+    green = np.linspace(0.25, 1.35, 8)
+    red = 0.10 + 1.05 * green - 0.30 * green ** 2
+    blue = 0.12 + 0.85 * green + 0.10 * green ** 2
+    return np.column_stack((red, green, blue))
+
+
+def test_the_grey_path_bends_through_the_patches():
+    """User direction (2026-11-09): "okay do the bendy line"."""
+    greys = _bending()
+    path = grey_line.fit_path(greys)
+    assert len(path.red) == 4 and len(path.blue) == 4
+    for c in (0, 2):
+        assert np.allclose(path.measured(c, greys[:, 1]), greys[:, c], atol=1e-6)
+    # A straight line misses these greys
+    straight = np.polyval(np.polyfit(greys[:, 1], greys[:, 0], 1), greys[:, 1])
+    assert np.max(np.abs(straight - greys[:, 0])) > 0.01
+    # Past the densest patch it runs straight at the end slope
+    end = np.polyval(np.polyder(path.red), path.white)
+    beyond = path.measured(0, np.array([path.white + 0.5]))[0]
+    assert beyond == pytest.approx(path.measured(0, np.array([path.white]))[0] + 0.5 * end)
+    # Saved and loaded with its bend
+    assert grey_line.GreyPath.from_mapping(path.to_mapping()) == path
+    # The transform still puts the greys on Nikon's line
+    green, _measured, moved, _lift = grey_line.moves(path, MASTER, TEMPLATES, BASE)
+    exposures = np.stack([CURVES.exposure(c, moved[c] + BASE[c]) for c in range(3)])
+    assert np.allclose(exposures, exposures[1], atol=1e-6)
+
+
+def test_few_patches_bend_less_and_a_line_that_turns_back_drops_a_degree():
+    greys = _bending()
+    assert len(grey_line.fit_path(greys[[0, 3, 7]]).red) == 2
+    assert len(grey_line.fit_path(greys[[0, 2, 5, 7]]).red) == 3
+    # Red that flattens and falls at the dense end cannot bend there
+    green = np.linspace(0.2, 1.4, 7)
+    turning = np.column_stack((0.1 + 1.6 * green - 0.62 * green ** 2, green, 0.9 * green + 0.1))
+    path = grey_line.fit_path(turning)
+    patches = np.linspace(path.black, path.white, 50)
+    assert np.all(np.diff(path.measured(0, patches)) > 0.0)
+    assert len(path.red) < 4
+
+
+def test_a_straight_grey_path_saved_before_the_bend_still_loads():
+    saved = {"red": [0.737, 0.108], "blue": [1.01, -0.084], "black": 0.6, "white": 1.6, "patches": 6}
+    path = grey_line.GreyPath.from_mapping(saved)
+    green = np.linspace(0.6, 2.5, 20)
+    assert np.allclose(path.measured(0, green), 0.737 * green + 0.108)
+    summary = grey_line.summary(path, MASTER, TEMPLATES, BASE)
+    assert np.allclose(summary["lines"]["red"], [0.737, 0.108, 0.0])
