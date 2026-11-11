@@ -197,7 +197,9 @@ def test_a_setting_selects_the_python_reference_only_for_an_inexact_step(
     ).exact is False
     with pytest.raises(ValueError, match="already registered"):
         native_core.register_step(inexact_step, "Another description.", exact=False)
-    assert set(native_core.selectable_steps()) == {inexact_step}
+    # Other modules register inexact steps too (the colour fringe correction).
+    selectable = native_core.selectable_steps()
+    assert inexact_step in selectable and not any(step.exact for step in selectable.values())
     native_core.set_python_reference_selector(lambda: [inexact_step, "cms", "unknown"])
     assert native_core.selected_python_reference() == (inexact_step,)
     assert native_core.get_native_core(inexact_step) is None

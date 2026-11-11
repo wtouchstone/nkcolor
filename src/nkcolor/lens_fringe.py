@@ -44,7 +44,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
-from .native_core import get_native_core
+from .native_core import get_native_core, register_step
 
 try:  # The reference needs OpenCV; the native path does not.
     import cv2
@@ -239,8 +239,17 @@ def _grain(fine_rel: np.ndarray, detail: np.ndarray) -> float:
     return float((1.4826 * np.median(np.abs(flat - np.median(flat)))) ** 2)
 
 
+#: The Rust code is close to this reference but not bit for bit, so a setting
+#: may select the reference (``nkcolor.native_core``, ``exact=False``).
+STEP = register_step(
+    "lens_fringe",
+    "Measures and corrects the colour fringes of a rendered picture.",
+    exact=False,
+).name
+
+
 def _native():
-    native = get_native_core()
+    native = get_native_core(STEP)
     return native if native is not None and getattr(native, "fringe", False) else None
 
 

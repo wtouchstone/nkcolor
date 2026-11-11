@@ -25,7 +25,7 @@ from test_lens_fringe import _picture, _scaled, _scene
 
 @pytest.fixture(scope="module")
 def native():
-    result = get_native_core()
+    result = get_native_core(lf.STEP)
     if result is None or not getattr(result, "fringe", False):
         pytest.skip("the native core library with the colour fringe correction is not built")
     return result
