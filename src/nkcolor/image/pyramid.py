@@ -33,7 +33,7 @@ def block_average(image: np.ndarray, target: int) -> np.ndarray:
     step = _step_for_target(image, target)
     if step == 1:
         return image
-    native = get_native_core()
+    native = get_native_core("preview_sizes")
     if native is not None:
         return native.block_average(image, step)
     return block_average_python(image, target)

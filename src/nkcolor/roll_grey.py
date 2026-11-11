@@ -78,7 +78,7 @@ RENDER_RANGE = (0.03, 0.97)
 
 
 def _native():
-    native = get_native_core()
+    native = get_native_core("roll_grey")
     return native if native is not None and native.analysis else None
 
 

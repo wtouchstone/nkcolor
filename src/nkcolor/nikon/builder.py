@@ -359,7 +359,7 @@ def analyze_prescan(
         raise ValueError("rect is outside the image")
     scale = np.asarray(exposure, dtype=np.float64).reshape(3)
     density = np.asarray(densities, dtype=np.float64).reshape(3)
-    native = get_native_core()
+    native = get_native_core("frame_setup")
     if native is None:
         return _analyze_prescan_python(image, scale, density, rectangle, variant)
     values = native.analyze_prescan(
@@ -764,7 +764,7 @@ def _build_preoutput_tables_python(parameters: BuilderParameters) -> np.ndarray:
 
 def build_preoutput_tables(parameters: BuilderParameters) -> np.ndarray:
     """Build Nikon's intermediate tables in Rust when it is available."""
-    native = get_native_core()
+    native = get_native_core("frame_setup")
     if native is not None:
         return native.build_preoutput_tables(
             parameters.curve_scalars(), parameters.control_x, parameters.control_y
@@ -827,7 +827,7 @@ def finish_builder_tables(
         raise ValueError("input_bits and output_bits must be from 1 through 16")
     preoutput = np.asarray(preoutput_tables, dtype=np.uint16).reshape(3, 65536)
     fixed = np.asarray(fixed_output_table, dtype=np.uint16).reshape(65536)
-    native = get_native_core()
+    native = get_native_core("frame_setup")
     if native is not None:
         return native.finish_builder_tables(preoutput, fixed, input_bits, output_bits)
     return _finish_builder_tables_python(preoutput, fixed, input_bits, output_bits)

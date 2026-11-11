@@ -81,7 +81,7 @@ def channel_shifts(densities: Sequence[np.ndarray]) -> np.ndarray:
 
 
 def _native():
-    native = get_native_core()
+    native = get_native_core("roll_light")
     return native if native is not None and native.analysis else None
 
 

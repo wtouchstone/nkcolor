@@ -1,21 +1,124 @@
 """Small ctypes bridge for exact Rust image operations.
 
-The Python implementations remain the reference and fallback. The native
-library is optional so source installs continue to work before a Rust build.
+The shipped server runs its image work in this native library (user
+direction, 2026-11-11: "we ship rust"). The Python implementations stay in
+the repository as references for the tests. They run in only two cases:
+
+- A test turns them on: the environment variable
+  ``NKCOLOR_TEST_PYTHON_REFERENCE`` lets a test run continue without the
+  library, and ``python_reference_for_tests()`` selects the Python path while
+  the library is loaded. The server launcher ignores the environment
+  variable, and no server code calls ``python_reference_for_tests()``.
+- A setting selects the Python reference for a step whose Rust code does not
+  match the reference bit for bit. Such a step is registered with
+  ``exact=False``. ``set_python_reference_selector`` connects the setting.
+
+In every other case, a step that needs the library raises
+``NativeCoreUnavailable`` with the reason that the library did not load.
+``native_status()`` reports the library and the implementation of each step.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
 import mmap
 import os
 from pathlib import Path
 import sys
 import threading
-from typing import Optional
+from typing import Callable, Dict, Iterable, Iterator, Optional
 
 import numpy as np
+
+
+#: Core functions version that this bridge needs.
+CORE_VERSION = 1
+#: Nikon CMS functions version that this bridge needs.
+CMS_VERSION = 1
+#: Set to a non-empty value in a test run to use the Python references when
+#: the native library is missing. The server launcher ignores it.
+TEST_REFERENCE_ENV = "NKCOLOR_TEST_PYTHON_REFERENCE"
+#: Set to a non-empty value to treat the native library as missing.
+DISABLE_ENV = "NKCOLOR_DISABLE_NATIVE_CORE"
+
+_ANALYSIS_FUNCTIONS = (
+    "nkcolor_banding_measure",
+    "nkcolor_banding_apply",
+    "nkcolor_roll_light",
+    "nkcolor_roll_neutral_weights",
+    "nkcolor_roll_grey_scale",
+)
+_PRECALIBRATION_FUNCTIONS = (
+    "nkcolor_scale_exposures_rgb16",
+    "nkcolor_correct_linear_f32",
+    "nkcolor_corrected_codes_rgb16",
+    "nkcolor_meter_percentiles_f32",
+)
+_CMS_FUNCTIONS = ("nkcolor_cml4_apply", "nkcolor_cml4_apply_variant")
+
+
+class NativeCoreUnavailable(RuntimeError):
+    """A step needs the native library, and the library did not load."""
+
+
+@dataclass(frozen=True)
+class NativeStep:
+    """One step of the work that runs in the native library.
+
+    ``exact`` is True when the Rust code gives the same bytes as the Python
+    reference. Only a step with ``exact=False`` can be set to run its Python
+    reference (user direction, 2026-11-11).
+    """
+
+    name: str
+    description: str
+    exact: bool = True
+
+
+_STEPS: Dict[str, NativeStep] = {}
+
+
+def register_step(name: str, description: str, *, exact: bool = True) -> NativeStep:
+    """Add a native-backed step. A later step registers here before it calls
+    ``get_native_core(name)``."""
+    step = NativeStep(str(name), str(description), bool(exact))
+    current = _STEPS.get(step.name)
+    if current is not None and current != step:
+        raise ValueError(f"the native step {step.name} is already registered differently")
+    _STEPS[step.name] = step
+    return step
+
+
+def native_steps() -> Dict[str, NativeStep]:
+    """All registered native-backed steps, by name."""
+    return dict(_STEPS)
+
+
+for _name, _description in (
+    ("preview_sizes", "Reduces a scan to its preview sizes by block averages."),
+    ("curve", "Evaluates a monotone curve on floating-point values."),
+    ("rgb16_to_rgb8", "Converts 16-bit display pixels to 8-bit pixels."),
+    ("nikon_tables", "Applies Nikon's rendered tables to the scan codes."),
+    ("light_conversion", "Applies the light, film-process and grey-line conversion tables."),
+    ("scan_codes", "Scales scan pixels to Nikon's exposure codes."),
+    ("precalibration", "Applies the pre-calibration curves and matrix."),
+    ("meter_percentiles", "Finds the density percentiles of the meter scan."),
+    ("exposure_scale", "Puts a scan at Nikon Scan's exposures."),
+    ("frame_setup", "Runs the pixel steps of Nikon's frame setup."),
+    ("emulation_curve", "Applies the pixels-only Nikon curve."),
+    ("emulation_default", "Renders a file without Nikon data with the default curve."),
+    ("output_edit", "Applies the output edit tables and colour grading."),
+    ("banding", "Measures and corrects the banding of one scan."),
+    ("roll_light", "Finds the tungsten-lit frames of a roll."),
+    ("roll_grey", "Finds the grey scale of a roll."),
+    ("cms", "Runs Nikon's colour management."),
+):
+    register_step(_name, _description)
+del _name, _description
 
 
 NATIVE_ROOT = Path(__file__).resolve().parent / "_native"
@@ -51,13 +154,17 @@ def _in_memory(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(value, dtype=np.uint16)
 
 
-def _library_path() -> Optional[Path]:
-    if os.environ.get("NKCOLOR_DISABLE_NATIVE_CORE"):
-        return None
-    names = {
+def _library_names() -> tuple:
+    return {
         "darwin": ("libnkcolor_native.dylib",),
         "win32": ("nkcolor_native.dll",),
     }.get(sys.platform, ("libnkcolor_native.so",))
+
+
+def _library_path() -> Optional[Path]:
+    if os.environ.get(DISABLE_ENV):
+        return None
+    names = _library_names()
     return next((NATIVE_ROOT / name for name in names if (NATIVE_ROOT / name).is_file()), None)
 
 
@@ -67,8 +174,20 @@ class NativeCore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.library = ctypes.CDLL(str(self.path))
-        if self.library.nkcolor_core_version() != 1:
-            raise ValueError(f"unsupported nkcolor native core library: {self.path}")
+        self.library.nkcolor_core_version.restype = ctypes.c_uint32
+        self.version = int(self.library.nkcolor_core_version())
+        if self.version != CORE_VERSION:
+            raise ValueError(
+                f"The library has core version {self.version}, and this server needs "
+                f"version {CORE_VERSION}."
+            )
+        self.library.nkcolor_cml4_version.restype = ctypes.c_uint32
+        self.cms_version = int(self.library.nkcolor_cml4_version())
+        if self.cms_version != CMS_VERSION:
+            raise ValueError(
+                f"The library has Nikon CMS version {self.cms_version}, and this server "
+                f"needs version {CMS_VERSION}."
+            )
         self.library.nkcolor_cpu_threads.restype = ctypes.c_uint32
         self.cpu_threads = int(self.library.nkcolor_cpu_threads())
         self.acceleration = None
@@ -138,9 +257,8 @@ class NativeCore:
             _F64_POINTER,
         )
         self.library.nkcolor_analyze_prescan_rgb16.restype = ctypes.c_int
-        self._variant_analyzer = getattr(
-            self.library, "nkcolor_analyze_prescan_variant_rgb16", None
-        )
+        self._require(("nkcolor_analyze_prescan_variant_rgb16",))
+        self._variant_analyzer = self.library.nkcolor_analyze_prescan_variant_rgb16
         if self._variant_analyzer is not None:
             self._variant_analyzer.argtypes = (
                 _U16_POINTER,
@@ -205,15 +323,17 @@ class NativeCore:
             ctypes.c_size_t,
         )
         self.library.nkcolor_gpu_rgb16_to_rgb8.restype = ctypes.c_int
-        # Roll analysis and per-frame banding (2026-11-03). An older library
-        # without them still loads; callers then use the Python reference.
-        self.analysis = getattr(self.library, "nkcolor_roll_grey_scale", None) is not None
-        if self.analysis:
-            self._bind_analysis()
+        # Roll analysis and per-frame banding (2026-11-03). The server has no
+        # Python fallback (2026-11-11), so a library without them does not load.
+        self._require(_ANALYSIS_FUNCTIONS)
+        self.analysis = True
+        self._bind_analysis()
         # Exposure scale and pre-calibration pixel steps (2026-11-03).
-        self.precalibration = getattr(self.library, "nkcolor_corrected_codes_rgb16", None) is not None
-        if self.precalibration:
-            self._bind_precalibration()
+        self._require(_PRECALIBRATION_FUNCTIONS)
+        self.precalibration = True
+        self._bind_precalibration()
+        self._require(_CMS_FUNCTIONS)
+        self._bind_cms()
         # Colour fringe correction (2026-11-11).
         self.fringe = getattr(self.library, "nkcolor_fringe_measure", None) is not None
         if self.fringe:
@@ -234,6 +354,21 @@ class NativeCore:
             function = getattr(self.library, name)
             function.argtypes = argtypes
             function.restype = ctypes.c_int
+
+    def _require(self, names: Iterable[str]) -> None:
+        """Refuse a library that lacks one of ``names``."""
+        missing = [name for name in names if getattr(self.library, name, None) is None]
+        if missing:
+            raise ValueError(f"The library lacks the functions {', '.join(missing)}.")
+
+    def _bind_cms(self) -> None:
+        u16 = _U16_POINTER
+        self.library.nkcolor_cml4_apply.argtypes = (u16, u16, ctypes.c_size_t)
+        self.library.nkcolor_cml4_apply.restype = ctypes.c_int
+        self.library.nkcolor_cml4_apply_variant.argtypes = (
+            u16, u16, ctypes.c_size_t, ctypes.c_uint8,
+        )
+        self.library.nkcolor_cml4_apply_variant.restype = ctypes.c_int
 
     def _bind_precalibration(self) -> None:
         size = ctypes.c_size_t
@@ -863,12 +998,196 @@ class NativeCore:
         return output
 
 
+@dataclass(frozen=True)
+class NativeLoad:
+    """The result of one attempt to load the native library."""
+
+    core: Optional[NativeCore]
+    path: Optional[Path]
+    error: Optional[str]
+    sha256: Optional[str]
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 @lru_cache(maxsize=1)
-def get_native_core() -> Optional[NativeCore]:
+def native_load() -> NativeLoad:
+    """Load the native library once and keep the reason when it fails."""
+    if os.environ.get(DISABLE_ENV):
+        return NativeLoad(
+            None, None,
+            f"The environment variable {DISABLE_ENV} turns off the native library.", None,
+        )
     path = _library_path()
     if path is None:
-        return None
+        names = " or ".join(_library_names())
+        return NativeLoad(None, None, f"The file {names} is not in {NATIVE_ROOT}.", None)
     try:
-        return NativeCore(path)
-    except (AttributeError, OSError, ValueError):
+        sha256 = file_sha256(path)
+    except OSError as error:
+        return NativeLoad(None, path, f"The file {path} cannot be read: {error}", None)
+    try:
+        return NativeLoad(NativeCore(path), path, None, sha256)
+    except (AttributeError, OSError, ValueError) as error:
+        detail = str(error).strip() or type(error).__name__
+        if not detail.endswith("."):
+            detail += "."
+        return NativeLoad(None, path, f"The file {path} did not load. {detail}", sha256)
+
+
+_lock = threading.Lock()
+_test_reference_env_allowed = True
+_forced_reference = 0
+_reference_selector: Optional[Callable[[], Iterable[str]]] = None
+
+
+def unavailable_message(load: Optional[NativeLoad] = None) -> str:
+    """The error text for a step that cannot run without the library."""
+    load = native_load() if load is None else load
+    return (
+        f"The native processing library did not load. {load.error} "
+        "The server needs this library to process images. Reinstall nkcolor to restore it."
+    )
+
+
+def disallow_test_reference() -> bool:
+    """Make the server ignore ``NKCOLOR_TEST_PYTHON_REFERENCE``.
+
+    The server launcher calls this. It returns True when the variable was set,
+    so that the launcher can log that it ignores it.
+    """
+    global _test_reference_env_allowed
+    with _lock:
+        _test_reference_env_allowed = False
+    return bool(os.environ.get(TEST_REFERENCE_ENV))
+
+
+def _test_reference_allowed() -> bool:
+    return _test_reference_env_allowed and bool(os.environ.get(TEST_REFERENCE_ENV))
+
+
+@contextmanager
+def python_reference_for_tests() -> Iterator[None]:
+    """Run every step on its Python reference inside this block. For tests only.
+
+    It applies to all threads, so a test can compare a whole call path, with
+    its worker threads, against the native path.
+    """
+    global _forced_reference
+    with _lock:
+        _forced_reference += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _forced_reference -= 1
+
+
+def set_python_reference_selector(selector: Optional[Callable[[], Iterable[str]]]) -> None:
+    """Connect the setting that selects the Python reference for some steps.
+
+    ``selector`` returns the names of the selected steps. Only steps
+    registered with ``exact=False`` can use it; other names are ignored.
+    """
+    global _reference_selector
+    with _lock:
+        _reference_selector = selector
+
+
+def selectable_steps() -> Dict[str, NativeStep]:
+    """The steps that a setting can switch to their Python reference."""
+    return {name: step for name, step in _STEPS.items() if not step.exact}
+
+
+def selected_python_reference() -> tuple:
+    """The sorted names of the steps that the setting switches to Python."""
+    selector = _reference_selector
+    if selector is None:
+        return ()
+    selectable = selectable_steps()
+    if not selectable:
+        return ()
+    return tuple(sorted({str(name) for name in selector() or ()} & selectable.keys()))
+
+
+def _require_step(step: Optional[str]) -> None:
+    if step is not None and step not in _STEPS:
+        raise ValueError(f"the native step {step} is not registered")
+
+
+def step_implementation(step: str) -> str:
+    """Which implementation ``step`` runs now.
+
+    "native": the Rust code. "python-setting": the Python reference that a
+    setting selects. "python-test": the Python reference that a test selects.
+    "unavailable": the library did not load, so the step stops with an error.
+    """
+    _require_step(step)
+    if _forced_reference:
+        return "python-test"
+    if not _STEPS[step].exact and step in selected_python_reference():
+        return "python-setting"
+    if native_load().core is not None:
+        return "native"
+    if _test_reference_allowed():
+        return "python-test"
+    return "unavailable"
+
+
+def get_native_core(step: Optional[str] = None) -> Optional[NativeCore]:
+    """The native core for ``step``, or None when ``step`` runs its Python reference.
+
+    None comes back only when a test selects the Python reference, or when a
+    setting selects it for a step that is not exact. When the library did not
+    load, this raises ``NativeCoreUnavailable``: the server never changes to
+    Python without a word.
+    """
+    _require_step(step)
+    if _forced_reference:
         return None
+    if step is not None and not _STEPS[step].exact and step in selected_python_reference():
+        return None
+    load = native_load()
+    if load.core is not None:
+        return load.core
+    if _test_reference_allowed():
+        return None
+    raise NativeCoreUnavailable(unavailable_message(load))
+
+
+def reset_for_tests() -> None:
+    """Load the library again on the next call. For tests only."""
+    native_load.cache_clear()
+
+
+def native_status() -> Dict[str, object]:
+    """The native library state and each step's implementation, for
+    ``/api/status`` and the startup log."""
+    load = native_load()
+    core = load.core
+    return {
+        "loaded": core is not None,
+        "path": None if load.path is None else str(load.path),
+        "sha256": load.sha256,
+        "core_version": None if core is None else core.version,
+        "cms_version": None if core is None else core.cms_version,
+        "required_core_version": CORE_VERSION,
+        "error": load.error,
+        "cpu_threads": None if core is None else core.cpu_threads,
+        "test_reference": bool(_forced_reference) or (core is None and _test_reference_allowed()),
+        "python_reference_selected": list(selected_python_reference()),
+        "steps": {
+            name: {
+                "description": step.description,
+                "exact": step.exact,
+                "implementation": step_implementation(name),
+            }
+            for name, step in sorted(_STEPS.items())
+        },
+    }

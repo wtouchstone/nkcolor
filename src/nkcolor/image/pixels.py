@@ -31,7 +31,7 @@ def rgb16_to_rgb8(image: np.ndarray) -> np.ndarray:
     source = np.asarray(image)
     if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] != 3:
         raise TypeError("source pixels must be an H by W by 3 uint16 image")
-    native = get_native_core()
+    native = get_native_core("rgb16_to_rgb8")
     if native is not None:
         return native.optimized_rgb16_to_rgb8(source)
     return rgb16_to_rgb8_python(source)

@@ -12,14 +12,14 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
-import sys
 from typing import Optional
 
 import numpy as np
 
+from nkcolor.native_core import get_native_core
+
 
 DEFAULT_ASSETS = Path(__file__).resolve().parents[1] / "assets" / "nikon" / "cml4"
-NATIVE_ROOT = Path(__file__).resolve().parents[1] / "_native"
 
 ASSET_SHA256 = {
     "lch-atan-u16le.bin": "56b8ac82456941a0a8aad6d7de2c79b21785529037b504582731ce6abcd143b1",
@@ -52,37 +52,12 @@ CML4_STAGE1_FILES = {
 }
 
 
-def _native_library_path() -> Optional[Path]:
-    if os.environ.get("NKCOLOR_DISABLE_NATIVE_CMS"):
-        return None
-    names = {
-        "darwin": ("libnkcolor_native.dylib",),
-        "win32": ("nkcolor_native.dll",),
-    }.get(sys.platform, ("libnkcolor_native.so",))
-    return next((NATIVE_ROOT / name for name in names if (NATIVE_ROOT / name).is_file()), None)
-
-
 def _load_native():
-    path = _native_library_path()
-    if path is None:
-        return None
-    library = ctypes.CDLL(str(path))
-    library.nkcolor_cml4_apply.argtypes = (
-        ctypes.POINTER(ctypes.c_uint16),
-        ctypes.POINTER(ctypes.c_uint16),
-        ctypes.c_size_t,
-    )
-    library.nkcolor_cml4_apply.restype = ctypes.c_int
-    library.nkcolor_cml4_apply_variant.argtypes = (
-        ctypes.POINTER(ctypes.c_uint16),
-        ctypes.POINTER(ctypes.c_uint16),
-        ctypes.c_size_t,
-        ctypes.c_uint8,
-    )
-    library.nkcolor_cml4_apply_variant.restype = ctypes.c_int
-    if library.nkcolor_cml4_version() != 1:
-        raise ValueError(f"unsupported nkcolor native CMS library: {path}")
-    return library
+    """The native library for the Nikon CMS, or None when a test selects the
+    Python reference. It raises ``NativeCoreUnavailable`` when the library
+    did not load (2026-11-11: no silent Python fallback)."""
+    core = get_native_core("cms")
+    return None if core is None else core.library
 
 
 def _load(path: Path, dtype: str, shape=None) -> np.ndarray:
@@ -276,6 +251,7 @@ class NikonCML4:
         image = np.asarray(source, dtype=np.uint16)
         if image.ndim < 2 or image.shape[-1] != 3:
             raise ValueError("CML4 input must end in three color channels")
+        self.native = _load_native()
         if self.native is None:
             return self._apply_python(image, chunk=chunk)
         flat = np.ascontiguousarray(image).reshape(-1, 3)

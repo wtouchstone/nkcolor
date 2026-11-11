@@ -115,7 +115,7 @@ def evaluate_curve(
 
 
 def _evaluate_curve_exact(values: np.ndarray, points: Curve) -> np.ndarray:
-    native = get_native_core()
+    native = get_native_core("curve")
     if native is not None:
         return native.curve_f32(values, points)
     return _evaluate_curve_python(values, points)

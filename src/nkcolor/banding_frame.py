@@ -131,7 +131,7 @@ def _level(picture: np.ndarray) -> np.ndarray:
 
 
 def _native():
-    native = get_native_core()
+    native = get_native_core("banding")
     return native if native is not None and native.analysis else None
 
 

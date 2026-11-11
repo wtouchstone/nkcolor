@@ -58,7 +58,7 @@ def _native_percentiles(linear: np.ndarray, rect):
     """The Rust core's 0.1 and 99.9 percentiles (2026-11-03), or None."""
     from nkcolor.nikon.precalibration import native_precalibration
 
-    native = native_precalibration()
+    native = native_precalibration("meter_percentiles")
     values = np.asarray(linear)
     if native is None or values.dtype != np.float32 or values.ndim != 3 or values.shape[2] != 3:
         return None

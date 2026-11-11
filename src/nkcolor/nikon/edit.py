@@ -864,7 +864,7 @@ class NikonEditSession:
             tables.astype(np.float32) * (FS16 / self.native_max)
         ).astype(np.uint16)
         rendered_tables = self.gamma[device16_tables]
-        native = get_native_core()
+        native = get_native_core("nikon_tables")
         if native is not None:
             return native.optimized_rgb16_lut(codes, rendered_tables)
         return apply_rgb_tables_python(codes, rendered_tables)
@@ -906,7 +906,7 @@ class NikonEditSession:
             selected / self.captured_exposures, dtype=np.float32
         ).reshape(3)
         source = self.light_source(source, settings)
-        native_core = get_native_core()
+        native_core = get_native_core("scan_codes")
         if native_core is not None and self._is_identity(settings):
             return native_core.scale_scan_codes(
                 source, source_scale, exposure_ratio, self.native_max

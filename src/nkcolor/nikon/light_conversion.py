@@ -29,6 +29,8 @@ from typing import Tuple
 
 import numpy as np
 
+from nkcolor.native_core import get_native_core
+
 LIGHT_STATES = ("tungsten", "sunlight")
 
 # log10 exposure added to red, green, blue in the sunlight state. Kodak
@@ -163,13 +165,32 @@ def code_lut(base_density, shift, curves=None) -> np.ndarray:
     return tables
 
 
-def apply_lut(pixels: np.ndarray, tables: np.ndarray) -> np.ndarray:
-    """Apply per-channel 16-bit tables to an H by W by 3 uint16 image."""
+def apply_lut_python(pixels: np.ndarray, tables: np.ndarray) -> np.ndarray:
+    """The Python reference of ``apply_lut``, for the tests."""
     image = np.asarray(pixels)
     out = np.empty(image.shape[:-1] + (3,), dtype=np.uint16)
     for channel in range(3):
         out[..., channel] = tables[channel][image[..., channel]]
     return out
+
+
+def apply_lut(pixels: np.ndarray, tables: np.ndarray) -> np.ndarray:
+    """Apply per-channel 16-bit tables to the first three channels of a uint16 image.
+
+    The native library runs it with ``rgb16_lut`` (user direction,
+    2026-11-11). The output is the same as ``apply_lut_python``, byte for
+    byte. ``tables`` holds three rows of uint16 values, one row per channel.
+    """
+    native = get_native_core("light_conversion")
+    if native is None:
+        return apply_lut_python(pixels, tables)
+    image = np.asarray(pixels)
+    lookup = np.asarray(tables)
+    if image.dtype.kind != "u" or image.dtype.itemsize != 2 or image.ndim < 1 or image.shape[-1] < 3:
+        raise TypeError("the light conversion needs a uint16 image with three or more channels")
+    if lookup.dtype.kind != "u" or lookup.dtype.itemsize != 2:
+        raise TypeError("the light conversion tables must be uint16")
+    return native.optimized_rgb16_lut(image[..., :3], lookup)
 
 
 def find_film_base(linear: np.ndarray) -> np.ndarray:
@@ -213,6 +234,7 @@ __all__ = [
     "SUNLIGHT_SHIFT",
     "FilmCurve",
     "apply_lut",
+    "apply_lut_python",
     "code_lut",
     "film_base_density",
     "find_film_base",

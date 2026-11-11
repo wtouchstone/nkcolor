@@ -121,9 +121,9 @@ def mix_density_channels(relative: np.ndarray, matrix: np.ndarray) -> np.ndarray
 mix_density_channels.same_as_mix_density_channels = True
 
 
-def native_precalibration():
+def native_precalibration(step: str = "precalibration"):
     """The native core when it runs the pre-calibration pixel steps."""
-    native = get_native_core()
+    native = get_native_core(step)
     return native if native is not None and native.precalibration else None
 
 

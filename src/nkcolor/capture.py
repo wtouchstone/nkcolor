@@ -152,7 +152,7 @@ def to_nikon_exposures(rgb: np.ndarray, manifest: Mapping[str, object]) -> np.nd
     source = np.asarray(rgb)
     if source.dtype != np.uint16 or source.ndim != 3 or source.shape[2] != 3:
         raise TypeError("the scan must be an H by W by 3 uint16 image")
-    native = get_native_core()
+    native = get_native_core("exposure_scale")
     if native is not None and native.precalibration:
         # The Rust core runs the same float64 scale (2026-11-03).
         return native.scale_exposures(source, scale.astype(np.float64))

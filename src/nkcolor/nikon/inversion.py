@@ -44,7 +44,7 @@ class NikonRenderer:
             model.selected_exposures / context.captured_exposures,
             dtype=np.float32,
         ).reshape(3)
-        native_core = get_native_core()
+        native_core = get_native_core("scan_codes")
         if native_core is not None and model.settings.is_identity:
             return native_core.scale_scan_codes(
                 source,
@@ -78,7 +78,7 @@ class NikonRenderer:
         codes: np.ndarray,
         model: PrecalibrationModel,
     ) -> np.ndarray:
-        native = get_native_core()
+        native = get_native_core("nikon_tables")
         if native is not None:
             return native.optimized_rgb16_lut(codes, model.rendered_tables)
         return apply_rgb_tables_python(codes, model.rendered_tables)

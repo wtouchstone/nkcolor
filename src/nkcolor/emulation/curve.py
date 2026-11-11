@@ -313,7 +313,7 @@ def apply_curve_u16(
         high = curve.hi if curve.hi is not None else np.ones(3)
     else:
         low, high = anchors
-    native = get_native_core()
+    native = get_native_core("emulation_curve")
     if native is not None:
         return native.emulation_curve(d_norm, low, high, curve.x, curve.y)
     positive = apply_curve(d_norm, curve, (low, high))

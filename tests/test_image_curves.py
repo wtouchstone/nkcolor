@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from nkcolor.image.curves import (
+    _evaluate_curve_python,
     evaluate_curve,
     evaluate_curve_exact,
     evaluate_curve_python,
@@ -82,10 +83,11 @@ def test_exact_evaluator_preserves_legacy_identity_curve_rounding():
     points = ((0.0, 0.0), (0.37, 0.37), (0.8, 0.8), (1.0, 1.0))
 
     native = get_native_core()
+    # The Python reference of the exact path also evaluates an identity curve
     expected = (
         native.curve_f32(values, points)
         if native is not None
-        else evaluate_curve_python(values, points)
+        else _evaluate_curve_python(values, points)
     )
     actual = evaluate_curve_exact(values, points)
 

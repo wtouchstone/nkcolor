@@ -79,7 +79,7 @@ def test_exposure_scale_matches_python(channels, native, monkeypatch):
     factors = np.array([1.37, 0.81, 1.0])
     monkeypatch.setattr(capture, "nikon_exposure_scale", lambda _manifest: factors)
     found = capture.to_nikon_exposures(rgb, manifest)
-    monkeypatch.setattr(capture, "get_native_core", lambda: None)
+    monkeypatch.setattr(capture, "get_native_core", lambda *_args: None)
     assert np.array_equal(found, capture.to_nikon_exposures(rgb, manifest))
 
 
@@ -115,7 +115,7 @@ def test_exposure_scale_reads_a_mapped_scan_in_blocks_and_matches_python(native,
     factors = np.array([1.37, 0.81, 1.0])
     monkeypatch.setattr(capture, "nikon_exposure_scale", lambda _manifest: factors)
     found = capture.to_nikon_exposures(mapped, manifest)
-    monkeypatch.setattr(capture, "get_native_core", lambda: None)
+    monkeypatch.setattr(capture, "get_native_core", lambda *_args: None)
     assert np.array_equal(found, capture.to_nikon_exposures(stored[..., :3], manifest))
 
 
