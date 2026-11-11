@@ -214,6 +214,26 @@ class NativeCore:
         self.precalibration = getattr(self.library, "nkcolor_corrected_codes_rgb16", None) is not None
         if self.precalibration:
             self._bind_precalibration()
+        # Colour fringe correction (2026-11-11).
+        self.fringe = getattr(self.library, "nkcolor_fringe_measure", None) is not None
+        if self.fringe:
+            self._bind_fringe()
+
+    def _bind_fringe(self) -> None:
+        size, i64 = ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)
+        signatures = {
+            "nkcolor_fringe_measure": (
+                _U16_POINTER, size, size, size, size, ctypes.c_double, size, size,
+                _F64_POINTER, _F64_POINTER, _F64_POINTER, i64, _F64_POINTER),
+            "nkcolor_fringe_apply": (
+                _U16_POINTER, size, size, size, size, _U16_POINTER, size, size,
+                ctypes.c_double, size, size, _F64_POINTER, _F64_POINTER, _F64_POINTER, i64,
+                _F64_POINTER),
+        }
+        for name, argtypes in signatures.items():
+            function = getattr(self.library, name)
+            function.argtypes = argtypes
+            function.restype = ctypes.c_int
 
     def _bind_precalibration(self) -> None:
         size = ctypes.c_size_t
@@ -351,6 +371,50 @@ class NativeCore:
         )
         if status:
             raise RuntimeError(f"native banding correction failed with status {status}")
+        return out
+
+    def fringe_measure(self, image: np.ndarray, px: float, rows: int, columns: int):
+        """The colour fringe of a rendered picture: scale, loss, blur, counts, grey."""
+        view, row_stride, pixel_stride = self._scan_view(image)
+        scale, blur, grey = (np.zeros(2, dtype=np.float64) for _ in range(3))
+        loss = np.zeros((2, rows, columns), dtype=np.float64)
+        counts = np.zeros((rows, columns), dtype=np.int64)
+        status = self.library.nkcolor_fringe_measure(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            float(px), rows, columns, scale.ctypes.data_as(_F64_POINTER),
+            loss.ctypes.data_as(_F64_POINTER), blur.ctypes.data_as(_F64_POINTER),
+            counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), grey.ctypes.data_as(_F64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native colour fringe measurement failed with status {status}")
+        return scale, loss, blur, counts, grey
+
+    def fringe_apply(self, image: np.ndarray, px: float, scale, loss, blur, counts, grey,
+                     out: np.ndarray) -> np.ndarray:
+        """Correct the first three channels of ``image`` into ``out``, which
+        must be a separate array that already holds any other channels."""
+        view, row_stride, pixel_stride = self._scan_view(image)
+        target = np.asarray(out)
+        if (
+            target.dtype != np.uint16 or target.shape[:2] != view.shape[:2] or target.shape[2] < 3
+            or not target.flags.writeable or target.strides[2] != 2
+            or target.strides[0] <= 0 or target.strides[1] <= 0 or np.shares_memory(target, view)
+        ):
+            raise TypeError("the output must be a separate writable uint16 image of the same size")
+        loss = np.ascontiguousarray(loss, dtype=np.float64)
+        counts = np.ascontiguousarray(counts, dtype=np.int64)
+        if loss.ndim != 3 or loss.shape[0] != 2 or counts.shape != loss.shape[1:]:
+            raise ValueError("the colour fringe measurement has the wrong shape")
+        values = [np.ascontiguousarray(v, dtype=np.float64).reshape(2) for v in (scale, blur, grey)]
+        status = self.library.nkcolor_fringe_apply(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            self._u16_pointer(target), target.strides[0] // 2, target.strides[1] // 2,
+            float(px), loss.shape[1], loss.shape[2], values[0].ctypes.data_as(_F64_POINTER),
+            loss.ctypes.data_as(_F64_POINTER), values[1].ctypes.data_as(_F64_POINTER),
+            counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), values[2].ctypes.data_as(_F64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native colour fringe correction failed with status {status}")
         return out
 
     def roll_light(self, densities):

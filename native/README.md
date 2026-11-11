@@ -24,6 +24,16 @@ to the bit in NumPy 1 and NumPy 2 (the percentile follows the running
 NumPy's float32 or float64 interpolation). Run
 `pytest tests/test_native_precalibration.py` for the comparison.
 
+`fringe.rs` (2026-11-11) runs the colour fringe correction of the Edit tab
+"Lens correction": the measurement and the correction of `nkcolor.lens_fringe`.
+It writes the OpenCV operations of the reference in Rust (Gaussian blur, area
+reduction, resampling on OpenCV's 1/32 pixel grid, phase correlation with a
+mixed-radix Fourier transform). It is close to the reference but not bit for
+bit: on six full-size frames the scale agreed within 0.001 ppm, the loss
+within 0.0002 and the corrected picture within 32 of 65535. It uses at most
+two threads (`parallel::run_small`). Run `pytest tests/test_lens_fringe_native.py`
+for the comparison.
+
 Run the Rust component tests with `cargo test --release`. Run the cross-language
 tests with `pytest tests/test_native_core.py`. Run the performance comparison
 with `python tools/benchmark_native_core.py`.

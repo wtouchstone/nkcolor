@@ -30,6 +30,11 @@ Correct (``apply``):
 Where red and blue are as sharp as green and in the same place, nothing
 changes. Constants are in pixels at 4000 dpi; ``apply`` and ``measure`` take
 the picture's scale against that.
+
+The Rust core (``native/src/fringe.rs``) runs the same steps when the native
+library is present, and ``measure`` and ``apply`` then call it; this module
+is the reference. The two agree closely but not to the bit
+(``tests/test_lens_fringe_native.py``).
 """
 
 from __future__ import annotations
@@ -37,8 +42,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Optional
 
-import cv2
 import numpy as np
+
+from .native_core import get_native_core
+
+try:  # The reference needs OpenCV; the native path does not.
+    import cv2
+except ImportError:  # pragma: no cover - only when OpenCV is absent
+    cv2 = None
 
 FORMAT = "nkcolor-lens-fringe-v1"
 #: Areas along the long and the short side.
@@ -228,10 +239,25 @@ def _grain(fine_rel: np.ndarray, detail: np.ndarray) -> float:
     return float((1.4826 * np.median(np.abs(flat - np.median(flat)))) ** 2)
 
 
+def _native():
+    native = get_native_core()
+    return native if native is not None and getattr(native, "fringe", False) else None
+
+
 def measure(image: np.ndarray, px: float = 1.0) -> FringeMeasurement:
     """Measure one rendered picture (uint16 sRGB). ``px``: pixels per 4000 dpi pixel."""
     if image.ndim != 3 or image.shape[2] < 3:
         raise TypeError("the picture must be an H by W by 3 image")
+    native = _native()
+    if native is not None and image.dtype == np.uint16 and min(image.shape[:2]) >= 2:
+        rows, cols = _grid(image.shape[:2])
+        scale, loss, blur, counts, grey = native.fringe_measure(image[..., :3], px, rows, cols)
+        return FringeMeasurement(tuple(float(v) for v in scale), loss, tuple(float(v) for v in blur), counts,
+                                 tuple(int(v) for v in image.shape[:2]), tuple(float(v) for v in grey))
+    return _measure_python(image, px)
+
+
+def _measure_python(image: np.ndarray, px: float) -> FringeMeasurement:
     lin = to_linear(image[..., :3])
     h, w = lin.shape[:2]
     rows, cols = _grid((h, w))
@@ -281,7 +307,9 @@ def measure(image: np.ndarray, px: float = 1.0) -> FringeMeasurement:
             for k, c in enumerate(_CHANNELS):
                 ch = sub[..., c] / ratio_box[k]
                 cf = (ch - _blur(ch, DETAIL_SIGMA * px)) / ratios_level(sub)
-                (dx, dy), response = cv2.phaseCorrelate(gf, cf.astype(np.float64), window)
+                # OpenCV multiplies its inputs by the window in place when the
+                # size needs no padding, so green's detail goes in as a copy.
+                (dx, dy), response = cv2.phaseCorrelate(gf.copy(), cf.astype(np.float64), window)
                 if response >= LEAST_RESPONSE and abs(dx) < 4 * px and abs(dy) < 4 * px:
                     found[c].append((centre, (dx, dy), n))
         result = []
@@ -390,6 +418,11 @@ def apply(image: np.ndarray, measurement: FringeMeasurement, px: float = 1.0) ->
     """
     if not measurement.active:
         return image
+    native = _native()
+    if native is not None and image.dtype == np.uint16 and min(image.shape[:2]) >= 2:
+        out = image.copy()
+        return native.fringe_apply(image[..., :3], px, measurement.scale, measurement.loss, measurement.blur,
+                                   measurement.counts, measurement.grey, out)
     lin = to_linear(image[..., :3])
     h, w = lin.shape[:2]
     for k, c in enumerate(_CHANNELS):

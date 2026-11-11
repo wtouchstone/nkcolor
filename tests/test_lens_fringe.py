@@ -1,10 +1,19 @@
-"""Colour fringe correction measured from the picture (nkcolor.lens_fringe)."""
+"""Colour fringe correction measured from the picture (nkcolor.lens_fringe).
+
+These tests run the Python reference. ``test_lens_fringe_native.py`` compares
+the Rust core with it.
+"""
 
 import cv2
 import numpy as np
 import pytest
 
 from nkcolor import lens_fringe as lf
+
+
+@pytest.fixture(autouse=True)
+def reference(monkeypatch):
+    monkeypatch.setattr(lf, "_native", lambda: None)
 
 
 def _scene(shape=(1200, 1800), seed=3):
@@ -105,3 +114,19 @@ def test_the_same_pixels_give_the_same_result():
     image = _picture(cv2.GaussianBlur(base, (0, 0), 1.6), base, base)
     a, b = lf.correct(image), lf.correct(image.copy())
     assert np.array_equal(a, b)
+
+
+def test_red_and_blue_with_the_same_fault_measure_the_same():
+    """OpenCV multiplies its phase-correlation inputs by the window in place
+    when the square needs no padding. The reference passed green's detail
+    without a copy, so blue, measured after red, saw green windowed twice
+    (found 2026-11-11 while porting to Rust). The interior squares here are
+    270 pixels, a size OpenCV does not pad."""
+    base = _scene((1308, 1800))
+    larger = _scaled(base, 1.0006)
+    rng = np.random.default_rng(7)
+    shared = rng.normal(0, 0.004, base.shape).astype(np.float32)
+    green = base * (1 + rng.normal(0, 0.004, base.shape).astype(np.float32))
+    image = lf.from_linear(np.stack([larger * 0.9 * (1 + shared), green, larger * 1.1 * (1 + shared)], axis=2))
+    measured = lf.measure(image)
+    assert measured.scale[0] == pytest.approx(measured.scale[1], abs=2e-7)
