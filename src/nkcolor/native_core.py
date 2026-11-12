@@ -354,6 +354,19 @@ class NativeCore:
         # receipts (2026-11-11). The server has no Python path for them.
         self._require(_FORMATS_FUNCTIONS)
         self._bind_formats()
+        # Full-size pixel steps: rotation, highlight recovery, LCH and HSL,
+        # Digital DEE (2026-11-11). The server has no Python path for them.
+        from . import native_pixels
+
+        self._require(native_pixels.FUNCTIONS)
+        native_pixels.bind(self.library)
+
+    def lch(self, image: np.ndarray, **settings) -> np.ndarray:
+        """The LCH and HSL output edits (``native_pixels.lch``). The output
+        edit package reaches the library only through this module."""
+        from . import native_pixels
+
+        return native_pixels.lch(self, image, **settings)
 
     def _bind_fringe(self) -> None:
         size, i64 = ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)
@@ -1238,3 +1251,8 @@ def native_status() -> Dict[str, object]:
             for name, step in sorted(_STEPS.items())
         },
     }
+
+
+# The pixel steps register their names here, so that every step is known
+# before the library loads (port step 3, 2026-11-11).
+from . import native_pixels as _native_pixels  # noqa: E402,F401

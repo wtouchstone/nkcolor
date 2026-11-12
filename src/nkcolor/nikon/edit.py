@@ -29,7 +29,7 @@ from nkcolor.image import (
 from nkcolor.native_core import file_backed, get_native_core
 
 from nkcolor.capture import CaptureBundle, to_nikon_exposures
-from . import builder
+from . import builder, custom_recovery
 from .build_cache import NikonBuildCache, precalibration_key
 from .custom_recovery import (
     HIGHLIGHT_BLOCK_SIZE,
@@ -952,12 +952,8 @@ class NikonEditSession:
             corrected_codes = self._corrected_codes(
                 source[row : row + 128], settings, selected, final_reference
             )
-            values = np.stack(
-                [extended_tables[channel, corrected_codes[..., channel]] for channel in range(3)],
-                axis=-1,
-            )
-            samples.append(_stable_highlight_samples(np.max(values, axis=2)))
-        return _robust_highlight_headroom(np.concatenate(samples))
+            samples.append(custom_recovery.code_samples(corrected_codes, extended_tables))
+        return custom_recovery.headroom_from_samples(np.concatenate(samples))
 
     def _cached_highlight_headroom(
         self,
@@ -1010,17 +1006,13 @@ class NikonEditSession:
         corrected_codes = renderer.corrected_codes(self.light_source(source, settings), model)
         if settings.highlight_recovery:
             extended = self._extended_gamma_tables(model)
-            values = np.stack(
-                [extended[channel, corrected_codes[..., channel]] for channel in range(3)],
-                axis=-1,
-            )
             if recovery_bounds is None:
-                headroom = _robust_highlight_headroom(np.max(values, axis=2))
+                headroom = custom_recovery.codes_headroom(corrected_codes, extended)
             else:
                 headroom = self._cached_highlight_headroom(
                     settings, selected, final_reference, extended, recovery_bounds
                 )
-            output = np.rint(np.clip(values / headroom, 0.0, FS16)).astype(np.uint16)
+            output = custom_recovery.recover(corrected_codes, extended, headroom)
         else:
             output = renderer.apply_tables(corrected_codes, model)
         return output, parameters, preoutput, tables
@@ -1230,11 +1222,7 @@ class NikonEditSession:
             stage_started = perf_counter()
             corrected_codes = self.renderer_for(settings).corrected_codes(source, model)
             if extended is not None:
-                values = np.stack(
-                    [extended[channel, corrected_codes[..., channel]] for channel in range(3)],
-                    axis=-1,
-                )
-                rendered = np.rint(np.clip(values / headroom, 0.0, FS16)).astype(np.uint16)
+                rendered = custom_recovery.recover(corrected_codes, extended, headroom)
             else:
                 rendered = self.renderer_for(settings).apply_tables(corrected_codes, model)
             inversion_ms += (perf_counter() - stage_started) * 1000.0

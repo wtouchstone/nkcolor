@@ -20,6 +20,21 @@ The program uses Python automatically when the native library is absent.
 | Pixels-only curve application | `nkcolor_emulation_curve_rgb16` | All output pixels |
 | Normal pixels-only inversion | `nkcolor_emulation_default_rgb16` | All output pixels |
 | Nikon CML4 | `nkcolor_cml4_apply` | All output pixels |
+| Fine rotation (bilinear) | `nkcolor_rotate_bilinear` | All output pixels |
+| Highlight recovery render | `nkcolor_highlight_render_rgb16` | All output pixels |
+| Highlight white point | `nkcolor_highlight_samples_rgb16`, `nkcolor_percentile_f64` | Every sample, the white point |
+| Highlight recovery tables | `nkcolor_highlight_extend_tables` | Every table value |
+| LCH and HSL output edits | `nkcolor_lch_rgb16` | All output pixels |
+| Digital DEE | `nkcolor_dee_analyze_rgb16`, `nkcolor_dee_apply_rgb16` | Analysis values, all output pixels |
+
+The pixel steps of port step 3 (2026-11-11) are bound in
+`src/nkcolor/native_pixels.py`. Their tests are
+`tests/test_native_pixel_steps.py` (highlight recovery, DEE, NumPy's float32
+sine and cosine), `nkcolor-webui/tests/test_native_rotation.py` and
+`nkcolor-webui/tests/test_native_lch.py`. Run them under the workspace
+interpreter (NumPy 1.24) and the shipped build interpreter (NumPy 2.2).
+The LCH port copies NumPy's float32 `np.sin` and `np.cos` algorithm, because
+NumPy does not call the C library for them.
 
 Rust unit tests check each operation in isolation. `tests/test_native_core.py`
 compares Rust with the Python reference on deterministic data. The existing

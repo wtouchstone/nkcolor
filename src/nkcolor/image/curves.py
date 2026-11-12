@@ -48,23 +48,27 @@ def _slopes(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     if len(x) == 2:
         slope = (y[1] - y[0]) / (x[1] - x[0])
         return np.asarray((slope, slope), dtype=np.float32)
+    # The float() casts keep the float64 arithmetic that NumPy 1.24 gave
+    # these float32 scalars with Python float literals. NumPy 2 keeps such
+    # operations in float32 (NEP 50), and the native kernel, which the
+    # server runs, computes in float64 (2026-11-11).
     h = np.diff(x)
     delta = np.diff(y) / h
     result = np.zeros_like(x)
     for index in range(1, len(x) - 1):
         if delta[index - 1] * delta[index] > 0.0:
-            left = 2.0 * h[index] + h[index - 1]
-            right = h[index] + 2.0 * h[index - 1]
+            left = 2.0 * float(h[index]) + float(h[index - 1])
+            right = float(h[index]) + 2.0 * float(h[index - 1])
             result[index] = (left + right) / (
-                left / delta[index - 1] + right / delta[index]
+                left / float(delta[index - 1]) + right / float(delta[index])
             )
 
-    def endpoint(h0: float, h1: float, d0: float, d1: float) -> float:
-        value = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+    def endpoint(h0, h1, d0, d1) -> float:
+        value = ((2.0 * float(h0) + float(h1)) * float(d0) - float(h0 * d1)) / float(h0 + h1)
         if np.sign(value) != np.sign(d0):
             return 0.0
-        if np.sign(d0) != np.sign(d1) and abs(value) > abs(3.0 * d0):
-            return 3.0 * d0
+        if np.sign(d0) != np.sign(d1) and abs(value) > abs(3.0 * float(d0)):
+            return 3.0 * float(d0)
         return value
 
     result[0] = endpoint(h[0], h[1], delta[0], delta[1])

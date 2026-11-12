@@ -6,9 +6,10 @@ import threading
 
 import numpy as np
 
+from nkcolor import native_pixels
 from nkcolor.native_core import get_native_core
 
-from . import builder
+from . import builder, custom_recovery
 from .assets import DEFAULT_ASSET_CACHE, NikonAssetCache
 from .cml4 import NikonCML4
 from .frame_context import NikonFrameContext
@@ -89,13 +90,18 @@ class NikonRenderer:
             16 - context.native_bits
         )
         unclipped = builder.build_unclipped_preoutput_tables(model.parameters)[:, indexes]
+        top_slope = max(
+            1.0,
+            float(int(self.assets.fixed[-1]) - int(self.assets.fixed[-2])),
+        )
+        native = get_native_core(native_pixels.HIGHLIGHT_RECOVERY)
+        if native is not None:
+            return native_pixels.extend_tables(
+                native, unclipped, model.rendered_tables, float(self.assets.fixed[-1]), top_slope
+            )
         extended = model.rendered_tables.astype(np.float64)
         over = unclipped > FS16
         if np.any(over):
-            top_slope = max(
-                1.0,
-                float(int(self.assets.fixed[-1]) - int(self.assets.fixed[-2])),
-            )
             fixed_extended = float(self.assets.fixed[-1]) + (unclipped - FS16) * top_slope
             continued = FS16 * np.power(
                 np.maximum(fixed_extended, 0.0) / FS16,
@@ -127,14 +133,9 @@ class NikonRenderer:
     ) -> np.ndarray:
         codes = self.corrected_codes(source, model)
         if highlight_recovery:
-            extended = self.extended_tables(model)
-            values = np.stack(
-                [extended[channel, codes[..., channel]] for channel in range(3)],
-                axis=-1,
+            output = custom_recovery.recover(
+                codes, self.extended_tables(model), float(highlight_headroom)
             )
-            output = np.rint(
-                np.clip(values / float(highlight_headroom), 0.0, FS16)
-            ).astype(np.uint16)
         else:
             output = self.apply_tables(codes, model)
         if cms:

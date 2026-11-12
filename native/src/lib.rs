@@ -4,13 +4,16 @@ use std::sync::OnceLock;
 mod analysis;
 mod banding;
 mod builder;
+mod dee;
 mod edit;
 mod emulation;
 mod formats;
 mod fringe;
 mod gpu;
+mod lch;
 mod npy;
 mod parallel;
+mod pixels;
 mod precalibration;
 mod roll;
 

@@ -1,0 +1,489 @@
+//! Full-size pixel steps (port step 3, 2026-11-11): fine rotation and
+//! highlight recovery.
+//!
+//! Each function gives the same bytes as its Python reference:
+//! `nkcolor_webui.app._rotate_bilinear` for the rotation and
+//! `nkcolor.nikon.custom_recovery` for highlight recovery. The tests in
+//! `nkcolor/tests/test_native_pixel_steps.py` and
+//! `nkcolor-webui/tests/test_native_rotation.py` compare every byte.
+
+use rayon::prelude::*;
+use std::slice;
+
+use crate::parallel;
+
+const OK: i32 = 0;
+const INVALID_POINTER: i32 = 1;
+const INVALID_ARGUMENT: i32 = 2;
+const CODE_OUT_OF_RANGE: i32 = 3;
+const FS16: f64 = 65535.0;
+
+trait Sample: Copy + Send + Sync {
+    fn to_f64(self) -> f64;
+    fn from_rounded(value: f64) -> Self;
+}
+
+impl Sample for u8 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+    #[inline]
+    fn from_rounded(value: f64) -> Self {
+        value as u8
+    }
+}
+
+impl Sample for u16 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+    #[inline]
+    fn from_rounded(value: f64) -> Self {
+        value as u16
+    }
+}
+
+struct Source<T> {
+    base: *const T,
+    height: usize,
+    width: usize,
+    channels: usize,
+    row_stride: isize,
+    pixel_stride: isize,
+    channel_stride: isize,
+}
+
+unsafe impl<T> Sync for Source<T> {}
+
+impl<T: Sample> Source<T> {
+    #[inline]
+    fn at(&self, y: usize, x: usize, c: usize) -> f64 {
+        let offset = y as isize * self.row_stride
+            + x as isize * self.pixel_stride
+            + c as isize * self.channel_stride;
+        unsafe { *self.base.offset(offset) }.to_f64()
+    }
+}
+
+/// One output row of the bilinear rotation, in the reference's float64
+/// order: weights `(1 - fx) * (1 - fy)`, `fx * (1 - fy)`, `(1 - fx) * fy`,
+/// `fx * fy`, then the four products added left to right and rounded half
+/// to even. Pixels whose four neighbours are not all inside stay 0.
+fn rotate_row<T: Sample>(
+    source: &Source<T>,
+    row: &mut [T],
+    y: usize,
+    output_height: usize,
+    cosine: f64,
+    sine: f64,
+    zero: T,
+) {
+    let channels = source.channels;
+    let output_width = row.len() / channels;
+    let source_cx = (source.width as f64 - 1.0) / 2.0;
+    let source_cy = (source.height as f64 - 1.0) / 2.0;
+    let output_cx = (output_width as f64 - 1.0) / 2.0;
+    let output_cy = (output_height as f64 - 1.0) / 2.0;
+    let dy = y as f64 - output_cy;
+    let width = source.width as i64;
+    let height = source.height as i64;
+    for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
+        let dx = x as f64 - output_cx;
+        let source_x = cosine * dx + sine * dy + source_cx;
+        let source_y = -sine * dx + cosine * dy + source_cy;
+        let x0 = source_x.floor() as i32 as i64;
+        let y0 = source_y.floor() as i32 as i64;
+        if x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height {
+            pixel.fill(zero);
+            continue;
+        }
+        let fx = source_x - x0 as f64;
+        let fy = source_y - y0 as f64;
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        for (c, value) in pixel.iter_mut().enumerate() {
+            let mixed = source.at(y0, x0, c) * w00
+                + source.at(y0, x0 + 1, c) * w10
+                + source.at(y0 + 1, x0, c) * w01
+                + source.at(y0 + 1, x0 + 1, c) * w11;
+            *value = T::from_rounded(mixed.round_ties_even());
+        }
+    }
+}
+
+unsafe fn rotate<T: Sample>(
+    source: Source<T>,
+    output: *mut T,
+    output_height: usize,
+    output_width: usize,
+    cosine: f64,
+    sine: f64,
+    zero: T,
+) -> i32 {
+    let Some(words) = output_height
+        .checked_mul(output_width)
+        .and_then(|value| value.checked_mul(source.channels))
+    else {
+        return INVALID_ARGUMENT;
+    };
+    let output = unsafe { slice::from_raw_parts_mut(output, words) };
+    let row_words = output_width * source.channels;
+    if row_words == 0 {
+        return OK;
+    }
+    let apply = |(y, row): (usize, &mut [T])| {
+        rotate_row(&source, row, y, output_height, cosine, sine, zero);
+    };
+    if parallel::should_parallel(output_height * output_width) {
+        parallel::run(|| output.par_chunks_mut(row_words).enumerate().for_each(apply));
+    } else {
+        output.chunks_mut(row_words).enumerate().for_each(apply);
+    }
+    OK
+}
+
+/// Rotate an image about its centre by bilinear sampling (the fine rotation
+/// of `app.apply_geometry`).
+///
+/// `source` points at the first sample of an H by W by C image of
+/// `sample_bytes`-byte samples (1: uint8, 2: uint16). The strides count
+/// samples and may be negative (NumPy views after `rot90` and flips).
+/// `output` receives a C-contiguous `output_height` by `output_width` by C
+/// image. `cosine` and `sine` come from the caller, so the angle needs no
+/// trigonometry here.
+///
+/// # Safety
+///
+/// Every sample that the strides reach must be readable, and `output` must
+/// address `output_height * output_width * channels` samples.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nkcolor_rotate_bilinear(
+    source: *const u8,
+    sample_bytes: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+    row_stride: isize,
+    pixel_stride: isize,
+    channel_stride: isize,
+    output: *mut u8,
+    output_height: usize,
+    output_width: usize,
+    cosine: f64,
+    sine: f64,
+) -> i32 {
+    if source.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    if channels == 0 || height == 0 || width == 0 || !cosine.is_finite() || !sine.is_finite() {
+        return INVALID_ARGUMENT;
+    }
+    match sample_bytes {
+        1 => unsafe {
+            rotate(
+                Source {
+                    base: source,
+                    height,
+                    width,
+                    channels,
+                    row_stride,
+                    pixel_stride,
+                    channel_stride,
+                },
+                output,
+                output_height,
+                output_width,
+                cosine,
+                sine,
+                0_u8,
+            )
+        },
+        2 => unsafe {
+            rotate(
+                Source {
+                    base: source as *const u16,
+                    height,
+                    width,
+                    channels,
+                    row_stride,
+                    pixel_stride,
+                    channel_stride,
+                },
+                output as *mut u16,
+                output_height,
+                output_width,
+                cosine,
+                sine,
+                0_u16,
+            )
+        },
+        _ => INVALID_ARGUMENT,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Highlight recovery
+
+/// `np.rint(np.clip(value / headroom, 0.0, 65535))`, as uint16.
+#[inline]
+fn recovered(value: f64, headroom: f64) -> u16 {
+    let scaled = value / headroom;
+    let low = if scaled > 0.0 { scaled } else { 0.0 };
+    let clipped = if low < FS16 { low } else { FS16 };
+    clipped.round_ties_even() as u16
+}
+
+/// Render corrected scan codes through the extended float64 tables and
+/// divide by the highlight white point (`edit._render_inversion`).
+///
+/// # Safety
+///
+/// `codes` and `output` must address `pixels * 3` words; `tables` must
+/// address `3 * entries` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
+    codes: *const u16,
+    output: *mut u16,
+    pixels: usize,
+    tables: *const f64,
+    entries: usize,
+    headroom: f64,
+) -> i32 {
+    if codes.is_null() || output.is_null() || tables.is_null() {
+        return INVALID_POINTER;
+    }
+    let (Some(words), Some(table_words)) = (pixels.checked_mul(3), entries.checked_mul(3)) else {
+        return INVALID_ARGUMENT;
+    };
+    if entries == 0 {
+        return INVALID_ARGUMENT;
+    }
+    let codes = unsafe { slice::from_raw_parts(codes, words) };
+    let output = unsafe { slice::from_raw_parts_mut(output, words) };
+    let tables = unsafe { slice::from_raw_parts(tables, table_words) };
+    let apply = |(input, result): (&[u16], &mut [u16])| -> Result<(), ()> {
+        for channel in 0..3 {
+            let code = input[channel] as usize;
+            if code >= entries {
+                return Err(());
+            }
+            result[channel] = recovered(tables[channel * entries + code], headroom);
+        }
+        Ok(())
+    };
+    let status = if parallel::should_parallel(pixels) {
+        parallel::run(|| codes.par_chunks_exact(3).zip(output.par_chunks_exact_mut(3)).try_for_each(apply))
+    } else {
+        codes.chunks_exact(3).zip(output.chunks_exact_mut(3)).try_for_each(apply)
+    };
+    if status.is_err() { CODE_OUT_OF_RANGE } else { OK }
+}
+
+const BLOCK: usize = 8;
+
+/// The median of 64 values as NumPy computes it: the mean of the two middle
+/// values, `(a + b) / 2`.
+#[inline]
+fn median64(values: &mut [f64; BLOCK * BLOCK]) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
+    let half = BLOCK * BLOCK / 2;
+    (values[half - 1] + values[half]) / 2.0
+}
+
+/// `custom_recovery.stable_highlight_samples(np.max(values, axis=2))` for
+/// the extended-table values of an H by W block of corrected codes.
+///
+/// Writes the samples to `output` (room for `height * width` values) and
+/// their count to `count`.
+///
+/// # Safety
+///
+/// `codes` must address `height * width * 3` words, `tables` `3 * entries`
+/// values, `output` `height * width` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_highlight_samples_rgb16(
+    codes: *const u16,
+    height: usize,
+    width: usize,
+    tables: *const f64,
+    entries: usize,
+    output: *mut f64,
+    count: *mut usize,
+) -> i32 {
+    if codes.is_null() || tables.is_null() || output.is_null() || count.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(pixels) = height.checked_mul(width) else {
+        return INVALID_ARGUMENT;
+    };
+    let (Some(words), Some(table_words)) = (pixels.checked_mul(3), entries.checked_mul(3)) else {
+        return INVALID_ARGUMENT;
+    };
+    if entries == 0 {
+        return INVALID_ARGUMENT;
+    }
+    let codes = unsafe { slice::from_raw_parts(codes, words) };
+    let tables = unsafe { slice::from_raw_parts(tables, table_words) };
+    let output = unsafe { slice::from_raw_parts_mut(output, pixels) };
+    if codes.iter().any(|&code| code as usize >= entries) {
+        return CODE_OUT_OF_RANGE;
+    }
+    let brightest = |index: usize| -> f64 {
+        let pixel = &codes[index * 3..index * 3 + 3];
+        let red = tables[pixel[0] as usize];
+        let green = tables[entries + pixel[1] as usize];
+        let blue = tables[entries * 2 + pixel[2] as usize];
+        // np.max over the channel axis: the first of equal values
+        let first = if green > red { green } else { red };
+        if blue > first { blue } else { first }
+    };
+    if height.min(width) < BLOCK {
+        for (index, value) in output.iter_mut().enumerate() {
+            *value = brightest(index);
+        }
+        unsafe { *count = pixels };
+        return OK;
+    }
+    let block_rows = height / BLOCK;
+    let block_columns = width / BLOCK;
+    let samples = &mut output[..block_rows * block_columns];
+    let apply = |(block_row, row): (usize, &mut [f64])| {
+        let mut values = [0.0_f64; BLOCK * BLOCK];
+        for (block_column, sample) in row.iter_mut().enumerate() {
+            for dy in 0..BLOCK {
+                for dx in 0..BLOCK {
+                    let y = block_row * BLOCK + dy;
+                    let x = block_column * BLOCK + dx;
+                    values[dy * BLOCK + dx] = brightest(y * width + x);
+                }
+            }
+            *sample = median64(&mut values);
+        }
+    };
+    if parallel::should_parallel(pixels) {
+        parallel::run(|| samples.par_chunks_mut(block_columns).enumerate().for_each(apply));
+    } else {
+        samples.chunks_mut(block_columns).enumerate().for_each(apply);
+    }
+    unsafe { *count = block_rows * block_columns };
+    OK
+}
+
+/// `np.percentile(values, q)` with NumPy's default linear method, for
+/// float64 values without NaN. The values are sorted in place.
+///
+/// # Safety
+///
+/// `values` must address `length` values; `result` one value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_percentile_f64(
+    values: *mut f64,
+    length: usize,
+    q: f64,
+    result: *mut f64,
+) -> i32 {
+    if values.is_null() || result.is_null() {
+        return INVALID_POINTER;
+    }
+    if !(0.0..=100.0).contains(&q) {
+        return INVALID_ARGUMENT;
+    }
+    let values = unsafe { slice::from_raw_parts_mut(values, length) };
+    unsafe { *result = percentile(values, q) };
+    OK
+}
+
+pub(crate) fn percentile(values: &mut [f64], q: f64) -> f64 {
+    let n = values.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if parallel::should_parallel(n) {
+        parallel::run(|| values.par_sort_unstable_by(f64::total_cmp));
+    } else {
+        values.sort_unstable_by(f64::total_cmp);
+    }
+    let quantile = q / 100.0;
+    let virtual_index = (n - 1) as f64 * quantile;
+    let (previous, next) = if virtual_index >= (n - 1) as f64 {
+        (n - 1, n - 1)
+    } else {
+        let below = virtual_index.floor();
+        (below as usize, below as usize + 1)
+    };
+    let previous_index = if virtual_index >= (n - 1) as f64 { -1.0 } else { virtual_index.floor() };
+    let gamma = virtual_index - previous_index;
+    let a = values[previous];
+    let b = values[next];
+    let difference = b - a;
+    if gamma >= 0.5 {
+        b - difference * (1.0 - gamma)
+    } else {
+        a + difference * gamma
+    }
+}
+
+/// `NikonRenderer.extended_tables`: continue each table above white with
+/// the fixed curve's top slope and a 1/2.2 gamma.
+///
+/// `unclipped` and `rendered` hold `3 * entries` values; `output` receives
+/// the extended float64 tables.
+///
+/// # Safety
+///
+/// Every pointer must address `3 * entries` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_highlight_extend_tables(
+    unclipped: *const f64,
+    rendered: *const u16,
+    entries: usize,
+    fixed_top: f64,
+    top_slope: f64,
+    output: *mut f64,
+) -> i32 {
+    if unclipped.is_null() || rendered.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(words) = entries.checked_mul(3) else {
+        return INVALID_ARGUMENT;
+    };
+    let unclipped = unsafe { slice::from_raw_parts(unclipped, words) };
+    let rendered = unsafe { slice::from_raw_parts(rendered, words) };
+    let output = unsafe { slice::from_raw_parts_mut(output, words) };
+    for ((value, &over), &table) in output.iter_mut().zip(unclipped).zip(rendered) {
+        *value = if over > FS16 {
+            let fixed_extended = fixed_top + (over - FS16) * top_slope;
+            let positive = if fixed_extended > 0.0 { fixed_extended } else { 0.0 };
+            FS16 * crate::lch::libm_pow(positive / FS16, 1.0 / 2.2)
+        } else {
+            f64::from(table)
+        };
+    }
+    OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_matches_numpy_linear() {
+        let mut values = vec![4.0, 1.0, 3.0, 2.0];
+        assert_eq!(percentile(&mut values.clone(), 50.0), 2.5);
+        assert_eq!(percentile(&mut values, 100.0), 4.0);
+    }
+
+    #[test]
+    fn recovered_rounds_half_to_even_and_clips() {
+        assert_eq!(recovered(2.5, 1.0), 2);
+        assert_eq!(recovered(3.5, 1.0), 4);
+        assert_eq!(recovered(-4.0, 1.0), 0);
+        assert_eq!(recovered(70000.0, 1.0), 65535);
+    }
+}

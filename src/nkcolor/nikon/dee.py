@@ -3,7 +3,9 @@
 The three user controls configure one processor. Nikon Scan converts them to
 three DLL bytes (`dee_core.visible_to_bytes`): Shadows and Highlights become
 `round(value * 2.55)` for SB and DH, and Threshold passes unchanged as GT.
-`dee_core` holds the exact port of the DLL's processor.
+`dee_core` holds the exact port of the DLL's processor. The server runs its
+Rust port (``nkcolor.native_pixels``, step ``dee``), which gives the same
+bytes; ``dee_core`` stays as the reference.
 
 The stage receives the Nikon positive and returns the DLL's result before the
 DLL's final complement. That keeps a neutral setting as the identity and lets
@@ -18,6 +20,9 @@ import operator
 from typing import Dict, Mapping, Optional
 
 import numpy as np
+
+from nkcolor import native_pixels
+from nkcolor.native_core import get_native_core
 
 from . import dee_core
 from .dee_core import DeeStatistics as DeeAnalysis
@@ -88,7 +93,11 @@ def dll_bytes(settings: DeeSettings):
 
 def analyze(image: np.ndarray) -> DeeAnalysis:
     """Run DEE's settings-independent statistics pass over the full image."""
-    return dee_core.analyze(_validate_image(image))
+    pixels = _validate_image(image)
+    native = get_native_core(native_pixels.DEE)
+    if native is not None:
+        return native_pixels.dee_analyze(native, pixels)
+    return dee_core.analyze(pixels)
 
 
 def apply(
@@ -106,7 +115,12 @@ def apply(
     if analysis is not None and tuple(analysis.source_shape) != tuple(pixels.shape[:2]):
         raise ValueError("the Digital DEE analysis belongs to a different image shape")
     sb, gt, dh = dll_bytes(settings)
-    result = dee_core.apply_positive(pixels, sb, gt, dh, stats=analysis, tile_rows=tile_rows)
+    native = get_native_core(native_pixels.DEE)
+    if native is not None:
+        stats = analysis if analysis is not None else native_pixels.dee_analyze(native, pixels)
+        result = native_pixels.dee_apply(native, pixels, stats, dee_core._sb_stored(sb), gt, dh)
+    else:
+        result = dee_core.apply_positive(pixels, sb, gt, dh, stats=analysis, tile_rows=tile_rows)
     if in_place and pixels.flags.writeable:
         pixels[...] = result
         return pixels
