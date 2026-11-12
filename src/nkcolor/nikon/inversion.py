@@ -56,7 +56,8 @@ class NikonRenderer:
         precalibration = native_precalibration()
         if precalibration is not None:
             correction = precalibration.correction_arguments(
-                model.settings, model.final_reference, context.span, context.native_bits
+                model.settings, model.final_reference, context.span, context.native_bits,
+                model.rolloff,
             )
             if correction is not None:
                 return precalibration.corrected_codes(
@@ -71,6 +72,7 @@ class NikonRenderer:
             model.final_reference,
             context.span,
             context.native_bits,
+            rolloff=model.rolloff,
         )
         return np.rint(corrected * context.native_max).astype(np.uint16)
 

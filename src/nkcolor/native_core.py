@@ -441,7 +441,7 @@ class NativeCore:
     def _bind_precalibration(self) -> None:
         size = ctypes.c_size_t
         correction = (ctypes.c_uint32, _F32_POINTER, _F32_POINTER, _F32_POINTER, _F32_POINTER,
-                      _F32_POINTER, _USIZE_POINTER)
+                      _F32_POINTER, _USIZE_POINTER, _F64_POINTER, size)
         signatures = {
             "nkcolor_scale_exposures_rgb16": (
                 _U16_POINTER, size, size, size, size, _F64_POINTER, _U16_POINTER),
@@ -707,9 +707,10 @@ class NativeCore:
         return output
 
     @staticmethod
-    def correction_arguments(settings, reference, span, bits: int):
+    def correction_arguments(settings, reference, span, bits: int, rolloff=None):
         """The C arguments of the pre-calibration controls, or None when an
-        input is not in the float32 the Python reference computes in."""
+        input is not in the float32 the Python reference computes in.
+        ``rolloff`` is a ``precalibration.ShadowRolloff`` or None."""
         from nkcolor.image import is_identity_curve, normalize_curve
 
         arrays = [np.asarray(reference), np.asarray(span), np.asarray(settings.matrix)]
@@ -733,13 +734,26 @@ class NativeCore:
             np.ascontiguousarray(np.asarray(settings.matrix).reshape(9)),
             np.ascontiguousarray(np.asarray(points, dtype=np.float32).reshape(-1)),
             np.asarray(counts, dtype=np.uintp),
+            None if rolloff is None else NativeCore.packed_rolloff(rolloff),
         ]
         pointer = lambda array: None if array is None else array.ctypes.data_as(_F32_POINTER)
         arguments = (
             ctypes.c_uint32(int(bits)), pointer(keep[0]), pointer(keep[1]), pointer(keep[2]),
             pointer(keep[3]), pointer(keep[4]), keep[5].ctypes.data_as(_USIZE_POINTER),
+            None if keep[6] is None else keep[6].ctypes.data_as(_F64_POINTER),
+            0 if keep[6] is None else keep[6].size,
         )
         return arguments, keep
+
+    @staticmethod
+    def packed_rolloff(rolloff) -> np.ndarray:
+        """The shadow colour roll-off as the native core reads it: the three
+        knot counts, slopes and bases, then each channel's (density,
+        exposure) knots."""
+        return np.ascontiguousarray(np.concatenate(
+            [[float(len(k)) for k in rolloff.knots], rolloff.slopes, rolloff.base]
+            + [np.asarray(k, dtype=np.float64).reshape(-1) for k in rolloff.knots]
+        ), dtype=np.float64)
 
     def correct_linear(self, linear: np.ndarray, correction) -> np.ndarray:
         arguments, _keep = correction

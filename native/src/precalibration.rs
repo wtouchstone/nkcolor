@@ -8,6 +8,7 @@
 
 use crate::edit::{curve_slopes, evaluate_curve};
 use crate::parallel;
+pub use crate::rolloff::Rolloff;
 use rayon::prelude::*;
 
 /// A strided RGB view, strides in samples.
@@ -83,6 +84,8 @@ pub struct Correction {
     pub bounds: Option<[[f32; 2]; 3]>,
     pub matrix: [[f32; 3]; 3],
     pub curves: [Option<(Vec<[f32; 2]>, Vec<f32>)>; 3],
+    /// The shadow colour roll-off (`rolloff.rs`), or None when it is off.
+    pub rolloff: Option<Rolloff>,
 }
 
 impl Correction {
@@ -93,6 +96,7 @@ impl Correction {
         bounds: Option<[[f32; 2]; 3]>,
         matrix: [[f32; 3]; 3],
         curves: [Option<Vec<[f32; 2]>>; 3],
+        rolloff: Option<Rolloff>,
     ) -> Self {
         let curves = curves.map(|points| {
             points.map(|points| {
@@ -107,6 +111,7 @@ impl Correction {
             bounds,
             matrix,
             curves,
+            rolloff,
         }
     }
 
@@ -137,11 +142,17 @@ impl Correction {
                 }
             };
         }
-        let mut out = [0.0f32; 3];
+        let mut mixed = [0.0f32; 3];
         for o in 0..3 {
             let m = self.matrix[o];
-            let mixed = m[0] * relative[0] + m[1] * relative[1] + m[2] * relative[2];
-            let corrected = mixed + self.reference[o];
+            mixed[o] = m[0] * relative[0] + m[1] * relative[1] + m[2] * relative[2];
+        }
+        if let Some(rolloff) = &self.rolloff {
+            mixed = rolloff.apply(mixed);
+        }
+        let mut out = [0.0f32; 3];
+        for o in 0..3 {
+            let corrected = mixed[o] + self.reference[o];
             out[o] = 10.0f32.powf(-corrected).clamp(0.0, 1.0);
         }
         out

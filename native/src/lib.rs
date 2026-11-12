@@ -17,6 +17,7 @@ mod parallel;
 mod pixels;
 mod precalibration;
 mod roll;
+mod rolloff;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_cpu_threads() -> u32 {

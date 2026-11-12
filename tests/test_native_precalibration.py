@@ -7,6 +7,8 @@ Python reference on the same input.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -131,3 +133,54 @@ def test_a_mapped_image_is_copied_into_memory_in_order(tmp_path):
     assert np.array_equal(copied, mapped[..., :3])
     plain = np.zeros((2, 2, 3), np.uint16)
     assert native_core._in_memory(plain) is plain
+
+
+def _rolloff():
+    from nkcolor.nikon import assets, builder
+
+    master, templates = builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")
+    return precalibration.ShadowRolloff.for_frame(
+        master, templates, REFERENCE, np.array([1.9, 1.0, 2.4]), np.array([1.0, 1.0, 1.0]),
+    )
+
+
+def test_shadow_rolloff_matches_python(native, monkeypatch):
+    """User direction, 2026-11-12: the shadow colour roll-off in Rust gives
+    the bits of the Python reference, below film base and above Nikon's
+    curve ends included."""
+    rng = np.random.default_rng(7)
+    linear = rng.uniform(0.0, 1.0, (64, 97, 3)).astype(np.float32)
+    linear[0, :4] = [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [1e-7, 0.5, 1.0], [0.97, 0.99, 0.95]]
+    settings = dataclasses.replace(_settings(None), shadow_rolloff=True)
+    rolloff = _rolloff()
+    found = correct_linear(linear, settings, REFERENCE, SPAN, 14, rolloff=rolloff)
+    monkeypatch.setattr(precalibration, "native_precalibration", lambda: None)
+    expected = correct_linear(linear, settings, REFERENCE, SPAN, 14, rolloff=rolloff)
+    assert np.array_equal(found, expected)
+    assert not np.array_equal(found, correct_linear(linear, _settings(None), REFERENCE, SPAN, 14))
+
+
+def test_shadow_rolloff_leaves_greys_alone():
+    """A grey has one exposure in all three channels, so it does not move;
+    a coloured pixel near film base fades toward grey."""
+    from nkcolor.nikon.grey_line import NikonCurves
+
+    rolloff = _rolloff()
+    curves = NikonCurves(*_characteristic())
+    greys = []
+    for step in (0.05, 0.2, 0.6, 1.5):
+        greys.append([float(curves.density(c, curves.exposure(c, rolloff.base[c]) + step)) - rolloff.base[c]
+                      for c in range(3)])
+    greys = np.asarray(greys, dtype=np.float32)
+    assert np.allclose(precalibration.shadow_rolloff(greys, rolloff), greys, atol=2e-6)
+    coloured = greys + np.array([0.0, 0.0, 0.08], dtype=np.float32)
+    moved = precalibration.shadow_rolloff(coloured, rolloff)
+    spread = lambda values: values[:, 2] - values[:, 1]
+    assert np.all(spread(moved - greys) < spread(coloured - greys))
+    assert spread(moved - greys)[0] < 0.5 * spread(coloured - greys)[0]
+
+
+def _characteristic():
+    from nkcolor.nikon import assets, builder
+
+    return builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")

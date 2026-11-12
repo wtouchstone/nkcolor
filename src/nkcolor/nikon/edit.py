@@ -59,7 +59,7 @@ from . import roll_negative
 # implementation lives in `custom_recovery.py` now.
 _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
-from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, correct_linear
+from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, ShadowRolloff, correct_linear
 from .profiles import CHANNELS, FS16, NEGATIVE
 
 #: One read of a scan file from disk at a time (performance trace,
@@ -202,6 +202,10 @@ class EditSettings:
     # Not Nikon's: the LS-5000 black rules on an LS-8000 frame, one of
     # ``ls5000_black.MODES`` (user request, 2026-11-10). "off" runs Nikon's own.
     ls5000_black: str = ls5000_black.OFF
+    # Not Nikon's: fade each pixel's colour toward grey as it nears film
+    # base, scan and meter alike (user direction, 2026-11-12;
+    # ``precalibration.shadow_rolloff``). Off runs the pre-calibration as before.
+    shadow_rolloff: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
@@ -258,6 +262,7 @@ class EditSettings:
             infrared_dust=infrared_dust,
             inversion_balance=inversion_balance,
             ls5000_black=ls5000_black.mode_from_mapping(data.get("ls5000_black")),
+            shadow_rolloff=bool(data.get("shadow_rolloff", False)),
         )
 
 
@@ -873,6 +878,15 @@ class NikonEditSession:
         exposure: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         variant = self.light_variant()
+        rolloff = None
+        if settings.shadow_rolloff and exposure is not None:
+            # The codes are taken at ``exposure``; the meter gets the same
+            # step in ``PrecalibrationBuilder.build``
+            assets = self.precalibration_builder.assets
+            rolloff = ShadowRolloff.for_frame(
+                assets.master, assets.templates, reference, exposure,
+                self.frame_context.startup_exposures,
+            )
         return correct_linear(
             linear,
             PrecalibrationSettings.from_value(settings),
@@ -880,6 +894,7 @@ class NikonEditSession:
             self.span if variant is None else variant.context.span,
             bits,
             mixer=_mix_density_channels,
+            rolloff=rolloff,
         )
 
     def _build(self, settings: EditSettings):
@@ -967,6 +982,7 @@ class NikonEditSession:
                 settings.density_bounds,
                 settings.analysis_rect,
                 settings.inversion_balance,
+                settings.shadow_rolloff,
             ),
             settings.infrared_dust,
             normalized_bounds,

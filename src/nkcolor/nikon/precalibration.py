@@ -32,6 +32,8 @@ class PrecalibrationSettings:
     # Not Nikon's: the editor's manual red and blue balance shifts. None runs
     # Nikon's own per-frame colour balance.
     inversion_balance: Optional[Tuple[float, float]] = None
+    # Not Nikon's: the shadow colour roll-off (``shadow_rolloff``).
+    shadow_rolloff: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "curves", tuple(tuple(curve) for curve in self.curves))
@@ -65,13 +67,110 @@ class PrecalibrationSettings:
             density_bounds=getattr(value, "density_bounds", None),
             analysis_rect=getattr(value, "analysis_rect", None),
             inversion_balance=getattr(value, "inversion_balance", None),
+            shadow_rolloff=bool(getattr(value, "shadow_rolloff", False)),
         )
 
     @property
     def is_identity(self) -> bool:
-        return all(is_identity_curve(curve) for curve in self.curves) and np.array_equal(
-            self.matrix, np.eye(3, dtype=np.float32)
+        return not self.shadow_rolloff and all(
+            is_identity_curve(curve) for curve in self.curves
+        ) and np.array_equal(self.matrix, np.eye(3, dtype=np.float32))
+
+
+#: The shadow colour roll-off's exposure scale, in Nikon's exposure units
+#: above film base: the weight is about 1 - exp(-m / SHADOW_ROLLOFF_SCALE).
+#: The weight that keeps a colour's look as its exposure drops, from each
+#: frame's own Nikon output curve, gave 0.35 to 0.64 (median 0.515) on 36
+#: London 250D frames (``diagnostics/250d-london-vignette/weights.py``).
+SHADOW_ROLLOFF_SCALE = 0.5
+
+
+@dataclass(frozen=True)
+class ShadowRolloff:
+    """What the shadow colour roll-off needs for one frame.
+
+    ``knots`` holds, per channel, Nikon's fixed curve from its corner up as
+    rows of (density, exposure); ``slopes`` the straight slope that
+    continues each curve past its ends (``grey_line.NikonCurves``). ``base``
+    is the film base (the pre-calibration reference) in the builder's
+    density scale.
+    """
+
+    knots: Tuple[np.ndarray, np.ndarray, np.ndarray]
+    slopes: Tuple[float, float, float]
+    base: Tuple[float, float, float]
+
+    @classmethod
+    def for_frame(cls, master, templates, reference, exposures, startup_exposures) -> "ShadowRolloff":
+        """``reference`` is the pre-calibration reference density in the
+        coordinate of codes taken at ``exposures``."""
+        from .grey_line import NikonCurves
+
+        curves = NikonCurves(master, templates)
+        knots = tuple(
+            np.ascontiguousarray(np.column_stack((curves.templates[c, curves.corners[c]:],
+                                                  curves.master[curves.corners[c]:])), dtype=np.float64)
+            for c in range(3)
         )
+        base = np.asarray(reference, dtype=np.float64).reshape(3) + np.log10(
+            np.maximum(np.asarray(exposures, dtype=np.float64).reshape(3), 1.0)
+            / np.maximum(np.asarray(startup_exposures, dtype=np.float64).reshape(3), 1.0)
+        )
+        return cls(knots, tuple(float(v) for v in curves.slopes), tuple(float(v) for v in base))
+
+
+def _interpolate(value, xs, ys, slope_ys_per_x: Optional[float] = None, slope_xs_per_y: Optional[float] = None):
+    """Piecewise-linear map from ``xs`` to ``ys`` that continues straight past
+    both ends. Written out in plain float64 steps so the Rust core and the
+    browser give the same bits (no ``np.interp``)."""
+    value = np.asarray(value, dtype=np.float64)
+    n = len(xs)
+    j = np.clip(np.searchsorted(xs, value, side="right") - 1, 0, n - 2)
+    inside = ys[j] + (value - xs[j]) * (ys[j + 1] - ys[j]) / (xs[j + 1] - xs[j])
+    if slope_xs_per_y is not None:
+        below = ys[0] + (value - xs[0]) / slope_xs_per_y
+        above = ys[-1] + (value - xs[-1]) / slope_xs_per_y
+    else:
+        below = ys[0] + slope_ys_per_x * (value - xs[0])
+        above = ys[-1] + slope_ys_per_x * (value - xs[-1])
+    return np.where(value < xs[0], below, np.where(value > xs[-1], above, inside))
+
+
+def shadow_rolloff(density: np.ndarray, rolloff: ShadowRolloff) -> np.ndarray:
+    """Fade each pixel's colour toward its own grey as it nears film base.
+
+    User direction, 2026-11-12 ("3. yes"). With the film correction every
+    channel reaches black at film base, and near black Nikon's output curve
+    turns a fixed difference between channels into an ever larger colour
+    ratio: a darker pixel gets more saturated, and a vignette turned blue
+    shade deep blue (``diagnostics/250d-london-vignette/FINDINGS.md``).
+
+    ``density`` is the pre-calibration density above the reference, after
+    the curves and the matrix (float32, last axis red, green, blue). Each
+    channel goes to Nikon's exposure above film base; the three move toward
+    their mean m by w = 1 - 1 / (1 + x + x^2/2 + x^3/6), x = max(m, 0) /
+    ``SHADOW_ROLLOFF_SCALE`` (the start of the series for 1 - exp(-x)), and
+    go back to density. Greys do not move. At film base a pixel becomes
+    grey; from about one exposure unit up the step changes almost nothing.
+    """
+    values = np.asarray(density, dtype=np.float32)
+    flat = values.reshape(-1, 3).astype(np.float64)
+    exposures = []
+    starts = []
+    for c in range(3):
+        x, m = rolloff.knots[c][:, 0], rolloff.knots[c][:, 1]
+        start = _interpolate(np.float64(rolloff.base[c]), x, m, slope_xs_per_y=rolloff.slopes[c])
+        starts.append(start)
+        exposures.append(_interpolate(rolloff.base[c] + flat[:, c], x, m, slope_xs_per_y=rolloff.slopes[c]) - start)
+    mean = (exposures[0] + exposures[1] + exposures[2]) / 3.0
+    t = np.maximum(mean, 0.0) / SHADOW_ROLLOFF_SCALE
+    weight = 1.0 - 1.0 / (1.0 + t + t * t / 2.0 + t * t * t / 6.0)
+    out = np.empty_like(flat)
+    for c in range(3):
+        x, m = rolloff.knots[c][:, 0], rolloff.knots[c][:, 1]
+        moved = mean + (exposures[c] - mean) * weight
+        out[:, c] = _interpolate(starts[c] + moved, m, x, slope_ys_per_x=rolloff.slopes[c]) - rolloff.base[c]
+    return out.astype(np.float32).reshape(values.shape)
 
 
 @dataclass(frozen=True)
@@ -85,6 +184,9 @@ class PrecalibrationModel:
     selected_exposures: np.ndarray
     final_reference: np.ndarray
     rendered_tables: np.ndarray
+    # The shadow colour roll-off for codes at ``selected_exposures``, or None
+    # when it is off.
+    rolloff: Optional[ShadowRolloff] = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -134,10 +236,14 @@ def correct_linear(
     span: np.ndarray,
     bits: int,
     mixer=mix_density_channels,
+    rolloff: Optional[ShadowRolloff] = None,
 ) -> np.ndarray:
-    """Apply only the explicit density curve and crosstalk controls."""
+    """Apply only the explicit density curve and crosstalk controls, and
+    the shadow colour roll-off when it is on and ``rolloff`` is given."""
     if settings.is_identity:
         return linear
+    if not settings.shadow_rolloff:
+        rolloff = None
     native = native_precalibration()
     if (
         native is not None
@@ -145,7 +251,7 @@ def correct_linear(
         and np.asarray(linear).dtype == np.float32
         and np.asarray(linear).ndim >= 1 and np.asarray(linear).shape[-1] == 3
     ):
-        correction = native.correction_arguments(settings, reference, span, bits)
+        correction = native.correction_arguments(settings, reference, span, bits, rolloff)
         if correction is not None:
             return native.correct_linear(linear, correction)
     floor = np.float32(1.0 / ((1 << bits) - 1))
@@ -172,6 +278,8 @@ def correct_linear(
                 )
         relative = low + normalized * bounds_span
     corrected = mixer(relative, settings.matrix)
+    if rolloff is not None:
+        corrected = shadow_rolloff(corrected, rolloff)
     corrected += reference.reshape(1, 1, 3)
     return np.power(np.float32(10.0), -corrected).clip(0.0, 1.0)
 
@@ -210,6 +318,7 @@ class PrecalibrationBuilder:
             settings.density_bounds,
             settings.analysis_rect,
             settings.inversion_balance,
+            settings.shadow_rolloff,
         )
 
         def make_model() -> PrecalibrationModel:
@@ -217,12 +326,19 @@ class PrecalibrationBuilder:
             meter_linear = context.meter_pixels.astype(np.float32) / FS16
             # Without pre-calibration curves or matrix, no pre-calibration
             # code runs before Nikon's frame setup (user direction, 2026-11-09)
+            rolloff = None
+            if settings.shadow_rolloff:
+                rolloff = ShadowRolloff.for_frame(
+                    self.assets.master, self.assets.templates, context.reference,
+                    context.meter_exposures, context.startup_exposures,
+                )
             corrected = meter_linear if settings.is_identity else correct_linear(
                 meter_linear,
                 settings,
                 context.reference,
                 context.span,
                 16,
+                rolloff=rolloff,
             )
             meter_codes = np.rint(corrected * FS16).astype(np.uint16)
             ranges = builder.analyze_prescan(
@@ -274,6 +390,12 @@ class PrecalibrationBuilder:
                 tables.astype(np.float32) * (FS16 / context.native_max)
             ).astype(np.uint16)
             rendered_tables = self.assets.gamma[device16]
+            scan_rolloff = None
+            if settings.shadow_rolloff:
+                scan_rolloff = ShadowRolloff.for_frame(
+                    self.assets.master, self.assets.templates, final_reference,
+                    selected, context.startup_exposures,
+                )
             return PrecalibrationModel(
                 settings=settings,
                 parameters=parameters,
@@ -282,6 +404,7 @@ class PrecalibrationBuilder:
                 selected_exposures=selected,
                 final_reference=final_reference,
                 rendered_tables=rendered_tables,
+                rolloff=scan_rolloff,
             )
 
         model, _cached = self.cache.get_or_build(key, make_model)

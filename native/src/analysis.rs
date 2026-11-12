@@ -6,7 +6,7 @@
 use std::slice;
 
 use crate::banding;
-use crate::precalibration::{self, Correction, Pixels};
+use crate::precalibration::{self, Correction, Pixels, Rolloff};
 use crate::roll;
 
 const INVALID_POINTER: i32 = 1;
@@ -271,6 +271,8 @@ unsafe fn correction(
     matrix: *const f32,
     curve_points: *const f32,
     curve_counts: *const usize,
+    rolloff: *const f64,
+    rolloff_length: usize,
 ) -> Option<Correction> {
     if reference.is_null() || span.is_null() || matrix.is_null() || curve_counts.is_null() || !(1..=16).contains(&bits) {
         return None;
@@ -284,6 +286,12 @@ unsafe fn correction(
     } else {
         let b = unsafe { slice::from_raw_parts(bounds, 6) };
         Some([[b[0], b[1]], [b[2], b[3]], [b[4], b[5]]])
+    };
+    let rolloff = if rolloff.is_null() {
+        None
+    } else {
+        let packed = unsafe { slice::from_raw_parts(rolloff, rolloff_length) };
+        Some(Rolloff::from_packed(packed)?)
     };
     let mut start = 0usize;
     let mut curves: [Option<Vec<[f32; 2]>>; 3] = [None, None, None];
@@ -310,6 +318,7 @@ unsafe fn correction(
             [matrix[6], matrix[7], matrix[8]],
         ],
         curves,
+        rolloff,
     ))
 }
 
@@ -331,11 +340,13 @@ pub unsafe extern "C" fn nkcolor_correct_linear_f32(
     matrix: *const f32,
     curve_points: *const f32,
     curve_counts: *const usize,
+    rolloff: *const f64,
+    rolloff_length: usize,
 ) -> i32 {
     if values.is_null() || output.is_null() {
         return INVALID_POINTER;
     }
-    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts) }) else {
+    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts, rolloff, rolloff_length) }) else {
         return INVALID_ARGUMENT;
     };
     let values = unsafe { slice::from_raw_parts(values, pixels * 3) };
@@ -364,11 +375,13 @@ pub unsafe extern "C" fn nkcolor_corrected_codes_rgb16(
     matrix: *const f32,
     curve_points: *const f32,
     curve_counts: *const usize,
+    rolloff: *const f64,
+    rolloff_length: usize,
 ) -> i32 {
     if source.is_null() || output.is_null() || exposure_ratio.is_null() {
         return INVALID_POINTER;
     }
-    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts) }) else {
+    let Some(correction) = (unsafe { correction(bits, reference, span, bounds, matrix, curve_points, curve_counts, rolloff, rolloff_length) }) else {
         return INVALID_ARGUMENT;
     };
     let ratio = unsafe { slice::from_raw_parts(exposure_ratio, 3) };
