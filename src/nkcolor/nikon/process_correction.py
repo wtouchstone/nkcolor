@@ -36,19 +36,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Mapping, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..native_core import get_native_core
 from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
 
 
 #: Density-above-base stretch for ECN-2 film, red, green, blue. Measured on
 #: the first 500T roll (``diagnostics/roll-slope-test``); it also holds on the
 #: second 500T roll (``diagnostics/500t-mechanism/FINDINGS.md``, section 9).
-#: The user chose one constant of the film process (2026-11-05); a per-roll
-#: measurement that ignores scene colour is follow-up work.
+#: The user chose one constant of the film process (2026-11-05). Since
+#: 2026-11-12 a roll's analysis measures its own factors
+#: (``measured_factors``); this constant stays for a roll with none. Measured
+#: blue on other rolls: 500T 1.35-1.45, 250D 1.12-1.22
+#: (``diagnostics/500t-measured-slopes``, ``diagnostics/250d-london-slopes``).
 ECN2_SLOPE_FACTORS = (1.006, 1.0, 1.544)
+#: The green range of the roll's grey scale that the slope measurement fits,
+#: density above the roll film base (``diagnostics/250d-london-slopes``).
+SLOPE_FIT_GREEN = (0.15, 1.2)
+#: The fewest grey scale points in that range for a measurement.
+SLOPE_FIT_POINTS = 4
+#: A measured factor outside this range is not used: the roll keeps
+#: ``ECN2_SLOPE_FACTORS``.
+SLOPE_FACTOR_LIMITS = (0.6, 2.0)
 #: The frame warning when the film base needs more than ``MAX_LIFT``.
 #: Shown on a frame whose film base is too far from Nikon's grey line for the
 #: correction; the frame then renders with Nikon's own inversion (user
@@ -119,13 +131,18 @@ class ProcessCorrection:
         return json.dumps(self.to_mapping(), sort_keys=True)
 
 
-def for_frame(film_type: str, ecn2_development: bool, balance: str, frame_light) -> ProcessCorrection:
+def for_frame(
+    film_type: str, ecn2_development: bool, balance: str, frame_light,
+    slope_factors: Optional[Sequence[float]] = None,
+) -> ProcessCorrection:
     """The correction for one frame from the roll's film settings.
 
     ``film_type`` is "c41" or "ecn2". ``ecn2_development``: C-41 film
     developed in ECN-2 (film base correction only, 2026-11-05). ``balance``:
     the light the film is balanced for. ``frame_light``: the frame's light, or
-    None when the roll has no analysis (no shift).
+    None when the roll has no analysis (no shift). ``slope_factors``: the
+    roll's measured ECN-2 factors (``measured_factors``), or None for
+    ``ECN2_SLOPE_FACTORS``.
     """
     if film_type not in FILM_TYPES:
         raise ValueError("the film type must be c41 or ecn2")
@@ -139,7 +156,10 @@ def for_frame(film_type: str, ecn2_development: bool, balance: str, frame_light)
         shift = DAYLIGHT_ON_TUNGSTEN if frame_light == "daylight" else TUNGSTEN_ON_DAYLIGHT
     return ProcessCorrection(
         film_base=ecn2 or (film_type == "c41" and bool(ecn2_development)),
-        factors=ECN2_SLOPE_FACTORS if ecn2 else (1.0, 1.0, 1.0),
+        factors=(
+            (ECN2_SLOPE_FACTORS if slope_factors is None else tuple(float(v) for v in slope_factors))
+            if ecn2 else (1.0, 1.0, 1.0)
+        ),
         shift=tuple(float(v) for v in shift),
     )
 
@@ -199,6 +219,78 @@ def fit_warning(correction: ProcessCorrection, master, templates, builder_base):
     return None
 
 
+def nikon_slope_ratios(master, templates) -> Tuple[float, float]:
+    """Red over green and blue over green slope of Nikon's fixed curves.
+
+    Each channel's slope is the median step of its curve against the master
+    exposure from point 10 up, past the flat start (as
+    ``tools/roll_slope_test.py``).
+    """
+    m = np.asarray(master, dtype=np.float64).reshape(-1)
+    t = np.asarray(templates, dtype=np.float64).reshape(3, -1)
+    steps = [float(np.median(np.diff(t[c])[10:] / np.diff(m)[10:])) for c in range(3)]
+    return steps[0] / steps[1], steps[2] / steps[1]
+
+
+def _weighted_slope(x: Sequence[float], y: Sequence[float], w: Sequence[float]) -> Optional[float]:
+    """The slope of the weighted least-squares line through the points.
+
+    Plain sums in point order, so the Rust core gives the same bits.
+    """
+    sw = sx = sy = sxx = sxy = 0.0
+    for xi, yi, wi in zip(x, y, w):
+        sw += wi
+        sx += wi * xi
+        sy += wi * yi
+        sxx += wi * xi * xi
+        sxy += wi * xi * yi
+    denominator = sw * sxx - sx * sx
+    if not denominator > 0.0:
+        return None
+    return (sw * sxy - sx * sy) / denominator
+
+
+def measured_factors_python(green, red, blue, share, master, templates) -> Optional[Tuple[float, float, float]]:
+    """The Python reference of ``measured_factors``."""
+    g = [float(v) for v in green]
+    keep = [i for i, v in enumerate(g) if SLOPE_FIT_GREEN[0] <= v <= SLOPE_FIT_GREEN[1]]
+    if len(keep) < SLOPE_FIT_POINTS:
+        return None
+    x = [g[i] for i in keep]
+    w = [float(share[i]) for i in keep]
+    red_slope = _weighted_slope(x, [float(red[i]) for i in keep], w)
+    blue_slope = _weighted_slope(x, [float(blue[i]) for i in keep], w)
+    if red_slope is None or blue_slope is None or not (red_slope > 0.0 and blue_slope > 0.0):
+        return None
+    nikon_red, nikon_blue = nikon_slope_ratios(master, templates)
+    factors = (nikon_red / red_slope, 1.0, nikon_blue / blue_slope)
+    low, high = SLOPE_FACTOR_LIMITS
+    if not all(low <= v <= high for v in factors):
+        return None
+    return factors
+
+
+def measured_factors(green, red, blue, share, master, templates) -> Optional[Tuple[float, float, float]]:
+    """A roll's ECN-2 slope factors from its grey scale, or None.
+
+    User direction, 2026-11-12 ("1. yes": measure the slopes, do not assume
+    them). ``green``, ``red``, ``blue`` and ``share`` are the roll's grey
+    scale on the raw negative, density above the roll film base
+    (``RollAnalysisService.population_path``). Each channel's slope against
+    green is a straight line weighted by each point's share of the pixels,
+    over ``SLOPE_FIT_GREEN``. A factor is Nikon's slope ratio over the
+    film's, so the corrected film rises as Nikon's curves expect. On the
+    London 250D roll this gave red 0.986, blue 1.218; leaving out one frame
+    moved them by 0.03 at most (``diagnostics/250d-london-slopes``). None
+    when the grey scale has too few points in range, or a factor falls
+    outside ``SLOPE_FACTOR_LIMITS``.
+    """
+    native = get_native_core("roll_slopes")
+    if native is not None and getattr(native, "analysis", False):
+        return native.roll_slope_factors(green, red, blue, share, master, templates)
+    return measured_factors_python(green, red, blue, share, master, templates)
+
+
 def tables(correction: ProcessCorrection, master, templates, base_density, builder_base) -> np.ndarray:
     """Tables that apply the correction to 16-bit codes.
 
@@ -248,6 +340,11 @@ __all__ = [
     "CHART_LIGHTS",
     "DAYLIGHT_ON_TUNGSTEN",
     "ECN2_SLOPE_FACTORS",
+    "SLOPE_FIT_GREEN",
+    "SLOPE_FACTOR_LIMITS",
+    "measured_factors",
+    "measured_factors_python",
+    "nikon_slope_ratios",
     "FAR_FROM_GREY_LINE",
     "FILM_TYPES",
     "LIGHTS",

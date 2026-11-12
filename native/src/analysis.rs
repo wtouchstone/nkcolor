@@ -14,6 +14,7 @@ const INVALID_ARGUMENT: i32 = 2;
 const GREY_NO_PIXELS: i32 = 3;
 const GREY_NO_RANGE: i32 = 4;
 const GREY_TOO_FEW: i32 = 5;
+const NO_SLOPES: i32 = 6;
 
 /// Split one buffer of rows into frames by their row counts.
 unsafe fn frames<'a>(values: *const f64, counts: &[usize], width: usize) -> Vec<&'a [f64]> {
@@ -188,6 +189,43 @@ pub unsafe extern "C" fn nkcolor_roll_grey_scale(
                 *found = n;
                 *used = result.frames;
             }
+            0
+        }
+    }
+}
+
+/// A roll's ECN-2 slope factors from its grey scale (2026-11-12).
+///
+/// # Safety
+///
+/// `points` holds 4 * `count` values (green, red, blue, share); `master`
+/// holds `curve_points` values and `templates` 3 * `curve_points`; `factors`
+/// addresses 3 values. Returns `NO_SLOPES` when the grey scale gives none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_roll_slope_factors(
+    points: *const f64,
+    count: usize,
+    master: *const f64,
+    templates: *const f64,
+    curve_points: usize,
+    factors: *mut f64,
+) -> i32 {
+    if points.is_null() || master.is_null() || templates.is_null() || factors.is_null() {
+        return INVALID_POINTER;
+    }
+    if curve_points < 12 {
+        return INVALID_ARGUMENT;
+    }
+    let points = unsafe { slice::from_raw_parts(points, 4 * count) };
+    let master = unsafe { slice::from_raw_parts(master, curve_points) };
+    let templates = unsafe { slice::from_raw_parts(templates, 3 * curve_points) };
+    let (green, rest) = points.split_at(count);
+    let (red, rest) = rest.split_at(count);
+    let (blue, share) = rest.split_at(count);
+    match roll::slope_factors(green, red, blue, share, master, templates) {
+        None => NO_SLOPES,
+        Some(found) => {
+            unsafe { slice::from_raw_parts_mut(factors, 3).copy_from_slice(&found) };
             0
         }
     }

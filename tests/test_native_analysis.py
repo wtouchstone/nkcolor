@@ -108,3 +108,20 @@ def test_grey_scale_refuses_what_python_refuses(native):
         roll_grey.grey_scale([np.zeros((0, 3))])
     with pytest.raises(ValueError, match="one weight per pixel"):
         roll_grey.grey_scale([np.ones((4, 3))], weights=[np.ones(3)])
+
+
+def test_slope_factors_match_python_to_the_bit(native):
+    # Measured ECN-2 slope factors (2026-11-12): Rust against the reference
+    from nkcolor.nikon import assets, builder, process_correction as pc
+
+    master, templates = builder.load_characteristic_resource(assets.ASSETS / "md3-resource-0x100CE578.bin")
+    rng = np.random.default_rng(11)
+    for _ in range(20):
+        green = np.sort(rng.uniform(0.0, 1.6, 31))
+        red = green * rng.uniform(0.8, 1.2) + rng.normal(0, 0.01, 31)
+        blue = green * rng.uniform(0.8, 1.1) + rng.normal(0, 0.01, 31)
+        share = rng.uniform(0.002, 0.08, 31)
+        found = native.roll_slope_factors(green, red, blue, share, master, templates)
+        reference = pc.measured_factors_python(green, red, blue, share, master, templates)
+        assert found == reference
+    assert native.roll_slope_factors(green[:3], red[:3], blue[:3], share[:3], master, templates) is None

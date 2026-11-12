@@ -51,6 +51,7 @@ _ANALYSIS_FUNCTIONS = (
     "nkcolor_roll_light",
     "nkcolor_roll_neutral_weights",
     "nkcolor_roll_grey_scale",
+    "nkcolor_roll_slope_factors",
 )
 _PRECALIBRATION_FUNCTIONS = (
     "nkcolor_scale_exposures_rgb16",
@@ -127,6 +128,7 @@ for _name, _description in (
     ("banding", "Measures and corrects the banding of one scan."),
     ("roll_light", "Finds the tungsten-lit frames of a roll."),
     ("roll_grey", "Finds the grey scale of a roll."),
+    ("roll_slopes", "Measures a roll's ECN-2 slope factors from its grey scale."),
     ("cms", "Runs Nikon's colour management."),
 ):
     register_step(_name, _description)
@@ -471,6 +473,8 @@ class NativeCore:
             "nkcolor_roll_grey_scale": (
                 _F64_POINTER, _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER,
                 _USIZE_POINTER, _USIZE_POINTER),
+            "nkcolor_roll_slope_factors": (
+                _F64_POINTER, size, _F64_POINTER, _F64_POINTER, size, _F64_POINTER),
         }
         for name, argtypes in signatures.items():
             function = getattr(self.library, name)
@@ -666,6 +670,26 @@ class NativeCore:
         if status:
             raise RuntimeError(f"native grey scale failed with status {status}")
         return points[:, : found.value], int(used.value)
+
+    def roll_slope_factors(self, green, red, blue, share, master, templates):
+        """``process_correction.measured_factors`` in the library: the
+        factors, or None."""
+        points = np.ascontiguousarray(np.stack([
+            np.asarray(green, dtype=np.float64), np.asarray(red, dtype=np.float64),
+            np.asarray(blue, dtype=np.float64), np.asarray(share, dtype=np.float64),
+        ]))
+        curve = np.ascontiguousarray(master, dtype=np.float64).reshape(-1)
+        rows = np.ascontiguousarray(templates, dtype=np.float64).reshape(3, curve.size)
+        factors = np.zeros(3, dtype=np.float64)
+        status = self.library.nkcolor_roll_slope_factors(
+            points.ctypes.data_as(_F64_POINTER), points.shape[1], curve.ctypes.data_as(_F64_POINTER),
+            rows.ctypes.data_as(_F64_POINTER), curve.size, factors.ctypes.data_as(_F64_POINTER),
+        )
+        if status == 6:
+            return None
+        if status:
+            raise RuntimeError(f"native slope factors failed with status {status}")
+        return tuple(float(v) for v in factors)
 
     def scale_exposures(self, rgb: np.ndarray, factors) -> np.ndarray:
         """``capture.to_nikon_exposures`` for an H by W by 3 (or a 3-channel

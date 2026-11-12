@@ -383,7 +383,155 @@ pub fn grey_scale(frames: &[&[f64]], weights: &[&[f64]]) -> Result<GreyPoints, G
         points.blue.push(g + blue_offset);
         points.share.push(mass);
     }
+    smooth_above_toe(&mut points);
     Ok(points)
+}
+
+/// Above this green density the grey scale is one smooth curve per channel.
+const TOE_KNEE: f64 = 0.30;
+/// Above the knee the search result blends into the curve over this range;
+/// below the knee it stays as found.
+const TOE_BLEND: f64 = 0.15;
+/// The fewest grey scale points above the knee for the curve.
+const TOE_FIT_POINTS: usize = 5;
+
+fn det3(a: &[[f64; 3]; 3]) -> f64 {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+
+/// Cramer's rule for a 3 by 3 system; None when it is singular.
+fn solve3(m: &[[f64; 3]; 3], v: &[f64; 3]) -> Option<[f64; 3]> {
+    let d = det3(m);
+    if !(d.abs() > 1e-18) {
+        return None;
+    }
+    let mut out = [0.0f64; 3];
+    for (column, value) in out.iter_mut().enumerate() {
+        let mut a = *m;
+        for row in 0..3 {
+            a[row][column] = v[row];
+        }
+        *value = det3(&a) / d;
+    }
+    Some(out)
+}
+
+/// Each channel's offset from green, from `TOE_KNEE` up, as one
+/// share-weighted quadratic, blended in from the knee; below the knee the
+/// search result stays (user direction, 2026-11-12: a grey search that one
+/// coloured surface cannot bend). The reference is `nkcolor.roll_grey.smooth_above_toe`.
+fn smooth_above_toe(points: &mut GreyPoints) {
+    let keep: Vec<usize> = (0..points.green.len()).filter(|&i| points.green[i] >= TOE_KNEE).collect();
+    if keep.len() < TOE_FIT_POINTS {
+        return;
+    }
+    let green = points.green.clone();
+    let share = points.share.clone();
+    for values in [&mut points.red, &mut points.blue] {
+        let offsets: Vec<f64> = (0..green.len()).map(|i| values[i] - green[i]).collect();
+        let mut s = [0.0f64; 5];
+        let mut t = [0.0f64; 3];
+        for &i in &keep {
+            let (g, w, o) = (green[i], share[i], offsets[i]);
+            let mut power = 1.0f64;
+            for k in 0..5 {
+                s[k] += w * power;
+                if k < 3 {
+                    t[k] += w * power * o;
+                }
+                power *= g;
+            }
+        }
+        let m = [[s[0], s[1], s[2]], [s[1], s[2], s[3]], [s[2], s[3], s[4]]];
+        let Some(c) = solve3(&m, &t) else { continue };
+        for i in 0..green.len() {
+            let g = green[i];
+            let fit = c[0] + c[1] * g + c[2] * g * g;
+            let blend = ((g - TOE_KNEE) / TOE_BLEND).clamp(0.0, 1.0);
+            values[i] = g + (1.0 - blend) * offsets[i] + blend * fit;
+        }
+    }
+}
+
+/// The green range of the grey scale that the slope measurement fits.
+const SLOPE_FIT_GREEN: (f64, f64) = (0.15, 1.2);
+/// The fewest grey scale points in that range for a measurement.
+const SLOPE_FIT_POINTS: usize = 4;
+/// A measured factor outside this range is not used.
+const SLOPE_FACTOR_LIMITS: (f64, f64) = (0.6, 2.0);
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    if n % 2 == 1 { values[n / 2] } else { (values[n / 2 - 1] + values[n / 2]) / 2.0 }
+}
+
+/// Red over green and blue over green slope of Nikon's fixed curves: each
+/// channel's median step against the master exposure from point 10 up.
+pub fn nikon_slope_ratios(master: &[f64], templates: &[f64]) -> (f64, f64) {
+    let points = master.len();
+    let mut slopes = [0.0f64; 3];
+    for (channel, slope) in slopes.iter_mut().enumerate() {
+        let t = &templates[channel * points..(channel + 1) * points];
+        let mut steps: Vec<f64> = (10..points - 1)
+            .map(|i| (t[i + 1] - t[i]) / (master[i + 1] - master[i]))
+            .collect();
+        *slope = median(&mut steps);
+    }
+    (slopes[0] / slopes[1], slopes[2] / slopes[1])
+}
+
+/// The slope of the weighted least-squares line, plain sums in point order.
+fn weighted_slope(x: &[f64], y: &[f64], w: &[f64]) -> Option<f64> {
+    let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 0..x.len() {
+        sw += w[i];
+        sx += w[i] * x[i];
+        sy += w[i] * y[i];
+        sxx += w[i] * x[i] * x[i];
+        sxy += w[i] * x[i] * y[i];
+    }
+    let denominator = sw * sxx - sx * sx;
+    if !(denominator > 0.0) {
+        return None;
+    }
+    Some((sw * sxy - sx * sy) / denominator)
+}
+
+/// A roll's ECN-2 slope factors from its grey scale (density above the roll
+/// film base on the raw negative), or None. The reference is
+/// `nkcolor.nikon.process_correction.measured_factors_python`.
+pub fn slope_factors(
+    green: &[f64],
+    red: &[f64],
+    blue: &[f64],
+    share: &[f64],
+    master: &[f64],
+    templates: &[f64],
+) -> Option<[f64; 3]> {
+    let keep: Vec<usize> = (0..green.len())
+        .filter(|&i| SLOPE_FIT_GREEN.0 <= green[i] && green[i] <= SLOPE_FIT_GREEN.1)
+        .collect();
+    if keep.len() < SLOPE_FIT_POINTS {
+        return None;
+    }
+    let x: Vec<f64> = keep.iter().map(|&i| green[i]).collect();
+    let w: Vec<f64> = keep.iter().map(|&i| share[i]).collect();
+    let r: Vec<f64> = keep.iter().map(|&i| red[i]).collect();
+    let b: Vec<f64> = keep.iter().map(|&i| blue[i]).collect();
+    let red_slope = weighted_slope(&x, &r, &w)?;
+    let blue_slope = weighted_slope(&x, &b, &w)?;
+    if !(red_slope > 0.0 && blue_slope > 0.0) {
+        return None;
+    }
+    let (nikon_red, nikon_blue) = nikon_slope_ratios(master, templates);
+    let factors = [nikon_red / red_slope, 1.0, nikon_blue / blue_slope];
+    if factors.iter().all(|v| SLOPE_FACTOR_LIMITS.0 <= *v && *v <= SLOPE_FACTOR_LIMITS.1) {
+        Some(factors)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -395,5 +543,31 @@ mod tests {
         let (tungsten, cut) = split_light(&[0.0, 0.01, 0.02, 0.3, 0.31]);
         assert_eq!(tungsten, vec![false, false, false, true, true]);
         assert!((cut - 0.16).abs() < 1e-12);
+    }
+
+    #[test]
+    fn slope_factors_undo_the_film_ratio() {
+        // Nikon's curves: red rises 0.8, blue 1.1 per unit of green
+        let master: Vec<f64> = (0..32).map(|i| i as f64 * 0.1).collect();
+        let mut templates = Vec::new();
+        for ratio in [0.8, 1.0, 1.1] {
+            templates.extend(master.iter().map(|m| m * ratio * 0.6));
+        }
+        // The film: red rises 1.0, blue 0.88 per unit of green
+        let green: Vec<f64> = (1..20).map(|i| i as f64 * 0.07).collect();
+        let red: Vec<f64> = green.iter().map(|g| 1.0 * g + 0.02).collect();
+        let blue: Vec<f64> = green.iter().map(|g| 0.88 * g - 0.01).collect();
+        let share = vec![0.05; green.len()];
+        let factors = slope_factors(&green, &red, &blue, &share, &master, &templates).unwrap();
+        assert!((factors[0] - 0.8).abs() < 1e-12);
+        assert!((factors[2] - 1.1 / 0.88).abs() < 1e-12);
+    }
+
+    #[test]
+    fn too_few_points_give_no_factors() {
+        let master: Vec<f64> = (0..32).map(|i| i as f64 * 0.1).collect();
+        let templates: Vec<f64> = (0..96).map(|i| (i % 32) as f64 * 0.06).collect();
+        let green = vec![0.2, 0.3, 0.4];
+        assert!(slope_factors(&green, &green, &green, &[1.0; 3], &master, &templates).is_none());
     }
 }

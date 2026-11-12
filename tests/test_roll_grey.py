@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from nkcolor import roll_grey
 from nkcolor.roll_grey import GreyScale, grey_scale, neutral_weights
 
 
@@ -191,3 +192,29 @@ def test_the_curves_keep_film_base_in_place():
         points = np.asarray(curves[name])
         assert np.interp(base, points[:, 0], points[:, 1]) == pytest.approx(base, abs=1e-5)
         assert np.interp(base / 2, points[:, 0], points[:, 1]) == pytest.approx(base / 2, abs=1e-5)
+
+
+def test_the_grey_scale_is_one_smooth_curve_above_the_toe():
+    """User direction, 2026-11-12: one coloured surface (blue sky) must not
+    bend the grey scale. Above the knee each channel is one quadratic; the
+    toe keeps its own shape."""
+    green = np.linspace(0.03, 1.5, 30)
+    share = np.full(30, 0.03)
+    toe = np.where(green < 0.2, 0.08 * np.sin(green / 0.2 * np.pi), 0.0)
+    red = green - 0.1 * green ** 2 + toe
+    sky = np.where((green > 1.0) & (green < 1.3), 0.12, 0.0)
+    blue = green - 0.02 * green + sky
+    new_red, new_blue = roll_grey.smooth_above_toe(green, red, blue, share)
+    new_red, new_blue = np.asarray(new_red), np.asarray(new_blue)
+    above = green >= roll_grey.TOE_KNEE
+    below = green < roll_grey.TOE_KNEE
+    # A true quadratic offset stays; the toe below the knee stays exactly
+    assert np.allclose(new_red[above], red[above], atol=1e-9)
+    assert np.array_equal(new_red[below], red[below])
+    # The sky bump shrinks to under half
+    bump = (green > 1.0) & (green < 1.3)
+    assert np.max(np.abs(new_blue[bump] - (green[bump] - 0.02 * green[bump]))) < 0.06
+    # Too few points above the knee: as found
+    few = green < 0.4
+    kept = roll_grey.smooth_above_toe(green[few], red[few], blue[few], share[few])
+    assert np.array_equal(np.asarray(kept[0]), red[few]) and np.array_equal(np.asarray(kept[1]), blue[few])

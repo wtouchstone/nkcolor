@@ -216,3 +216,32 @@ def test_the_chart_light_change_is_against_the_films_own_light():
         pc.chart_light_change("moonlight", "daylight")
     with pytest.raises(ValueError):
         pc.chart_light_change("flash", "fluorescent")
+
+
+def test_measured_factors_undo_the_film_ratio():
+    # User direction, 2026-11-12: measure the slopes, do not assume them
+    nikon_red, nikon_blue = pc.nikon_slope_ratios(MASTER, TEMPLATES)
+    green = np.linspace(0.02, 1.5, 31)
+    red, blue = 1.05 * green, 0.9 * green
+    share = np.full(31, 0.03)
+    factors = pc.measured_factors_python(green, red, blue, share, MASTER, TEMPLATES)
+    assert factors[1] == 1.0
+    assert factors[0] == pytest.approx(nikon_red / 1.05, abs=1e-12)
+    assert factors[2] == pytest.approx(nikon_blue / 0.9, abs=1e-12)
+    assert pc.measured_factors(green, red, blue, share, MASTER, TEMPLATES) == pytest.approx(factors, abs=1e-15)
+
+
+def test_measured_factors_refuse_too_few_points_or_wild_values():
+    green = np.linspace(0.02, 1.5, 31)
+    share = np.full(31, 0.03)
+    assert pc.measured_factors_python(green[:4], green[:4], green[:4], share[:4], MASTER, TEMPLATES) is None
+    # A blue that barely rises gives a factor far past the limit
+    assert pc.measured_factors_python(green, green, 0.2 * green, share, MASTER, TEMPLATES) is None
+
+
+def test_a_roll_measurement_replaces_the_constant_factors():
+    measured = (0.986, 1.0, 1.218)
+    assert pc.for_frame("ecn2", False, "daylight", None, measured).factors == measured
+    assert pc.for_frame("ecn2", False, "daylight", None).factors == pc.ECN2_SLOPE_FACTORS
+    # C-41 film developed in ECN-2 keeps the film base step only
+    assert pc.for_frame("c41", True, "daylight", None, measured).factors == (1.0, 1.0, 1.0)

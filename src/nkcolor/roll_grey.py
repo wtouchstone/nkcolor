@@ -357,12 +357,90 @@ def _grey_scale_python(densities, weights, base, base_frames) -> GreyScale:
         share.append(float(mass))
     if not green:
         raise ValueError("the roll has too few pixels to find a grey scale")
+    red, blue = smooth_above_toe(green, red, blue, share)
     return GreyScale(
         green=tuple(green), red=tuple(red), blue=tuple(blue), share=tuple(share),
         frame_count=len(frames),
         base=tuple(float(v) for v in base),
         base_frames=tuple(int(v) for v in base_frames),
     )
+
+
+#: Above this green density (above film base) the grey scale is one smooth
+#: curve per channel (``smooth_above_toe``).
+TOE_KNEE = 0.30
+#: Above the knee the search result blends into the curve over this range;
+#: below the knee it stays as found.
+TOE_BLEND = 0.15
+#: The fewest grey scale points above the knee for the curve.
+TOE_FIT_POINTS = 5
+
+
+def _solve3(m, v):
+    """Cramer's rule for a 3 by 3 system; None when it is singular."""
+    def det(a):
+        return (a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
+    d = det(m)
+    if not abs(d) > 1e-18:
+        return None
+    out = []
+    for column in range(3):
+        a = [[v[row] if col == column else m[row][col] for col in range(3)] for row in range(3)]
+        out.append(det(a) / d)
+    return out
+
+
+def smooth_above_toe(green, red, blue, share):
+    """Make each channel one smooth curve against green above the toe.
+
+    User direction, 2026-11-12 ("4. yes": make the grey search harder to
+    fool). The search follows the largest population that runs through the
+    densities, so a large coloured surface can bend it: blue sky gave the
+    London 250D frames 02-18 a blue bump of +0.10 at green 1.0-1.3. True
+    greys above green 0.3 follow one quadratic in each channel's offset from
+    green within 0.006-0.015 rms on every chart roll; a straight line misses
+    Pro Image's blue by up to 0.074 (``diagnostics/grey-scale-smoothing``).
+
+    Each channel's offset from green, at the points from ``TOE_KNEE`` up,
+    gets a share-weighted quadratic. The search result blends into it from
+    the knee over ``TOE_BLEND``; below the knee it stays as found, so the
+    toe keeps its own shape. On the XA
+    250D roll the grey scale's distance from the chart greys fell from
+    0.023 / 0.049 (red / blue rms) to 0.019 / 0.038, and the London sky bump
+    from +0.10 to +0.05. Plain sums in point order, so the Rust core gives
+    the same bits. With fewer than ``TOE_FIT_POINTS`` points above the knee
+    the grey scale stays as found.
+    """
+    green = [float(v) for v in green]
+    keep = [i for i, g in enumerate(green) if g >= TOE_KNEE]
+    if len(keep) < TOE_FIT_POINTS:
+        return list(red), list(blue)
+    out = []
+    for values in (red, blue):
+        offsets = [float(values[i]) - green[i] for i in range(len(green))]
+        s = [0.0] * 5
+        t = [0.0] * 3
+        for i in keep:
+            g, w, o = green[i], float(share[i]), offsets[i]
+            power = 1.0
+            for k in range(5):
+                s[k] += w * power
+                if k < 3:
+                    t[k] += w * power * o
+                power *= g
+        c = _solve3([[s[0], s[1], s[2]], [s[1], s[2], s[3]], [s[2], s[3], s[4]]], t)
+        if c is None:
+            out.append(list(values))
+            continue
+        smoothed = []
+        for i, g in enumerate(green):
+            fit = c[0] + c[1] * g + c[2] * g * g
+            blend = min(1.0, max(0.0, (g - TOE_KNEE) / TOE_BLEND))
+            smoothed.append(g + (1.0 - blend) * offsets[i] + blend * fit)
+        out.append(smoothed)
+    return out[0], out[1]
 
 
 #: Points in each neutralizing curve between its two end points.
