@@ -360,6 +360,12 @@ class NativeCore:
 
         self._require(native_pixels.FUNCTIONS)
         native_pixels.bind(self.library)
+        # Image codecs and reductions (2026-11-11). Their Python references
+        # are in ``codecs_reference``, for the tests.
+        from . import native_codecs
+
+        self._require(native_codecs.FUNCTIONS)
+        native_codecs.bind(self.library)
 
     def lch(self, image: np.ndarray, **settings) -> np.ndarray:
         """The LCH and HSL output edits (``native_pixels.lch``). The output
@@ -1256,3 +1262,4 @@ def native_status() -> Dict[str, object]:
 # The pixel steps register their names here, so that every step is known
 # before the library loads (port step 3, 2026-11-11).
 from . import native_pixels as _native_pixels  # noqa: E402,F401
+from . import native_codecs as _native_codecs  # noqa: E402,F401

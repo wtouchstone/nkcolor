@@ -44,6 +44,21 @@ files it writes are the same bytes as the Python reference writes. Reads go
 in bounded 4 MiB blocks; no file is loaded whole. Run
 `pytest tests/test_packed_native_parity.py` for the comparison.
 
+`codecs/` (2026-11-11) holds the server's image codecs and reductions:
+OpenCV's area reduction (`resize.rs`), the JPEG writer and reader of
+libjpeg-turbo (`jpeg.rs`), the PNG files of OpenCV with libpng and of the
+server's `encode_png` (`png.rs`, with the C zlib 1.3.1 of `libz-sys`), the
+export TIFF of tifffile (`tiff.rs`, with libdeflate 1.25, the LZW of
+imagecodecs and zstd 1.5.7) and the WebP export (`webp.rs`, with libwebp
+1.6.0 in `third_party/libwebp`, compiled by `build.rs`). Python calls it
+through `nkcolor.native_codecs`. Every file and every reduced picture is the
+same bytes as the Python reference in `nkcolor.codecs_reference` (OpenCV
+4.12, imagecodecs 2026.8.16, tifffile 2026.8.23), on ARM and on x86-64.
+OpenCV's area reduction differs between the two: its ARM build fuses a
+scalar multiply and add, and `resize.rs` does the same on ARM only. Run
+`pytest tests/test_native_codecs.py` for the comparison. The Windows
+cross-build needs `rustup component add llvm-tools` for `llvm-lib`.
+
 Run the Rust component tests with `cargo test --release`. Run the cross-language
 tests with `pytest tests/test_native_core.py`. Run the performance comparison
 with `python tools/benchmark_native_core.py`.

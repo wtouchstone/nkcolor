@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 mod analysis;
 mod banding;
 mod builder;
+mod codecs;
 mod dee;
 mod edit;
 mod emulation;

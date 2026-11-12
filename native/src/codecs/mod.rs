@@ -1,0 +1,362 @@
+//! Image codecs and reductions for the server (port step 4, 2026-11-11).
+//!
+//! The server encoded, decoded and reduced its pictures through OpenCV,
+//! imagecodecs, tifffile and zlib from Python. This module holds the Rust
+//! code that replaces those calls:
+//!
+//! - `resize`: OpenCV's `INTER_AREA` reduction and the block averages of the
+//!   preview sizes;
+//! - `jpeg`: the JPEG writer and reader of libjpeg-turbo;
+//! - `png`: the PNG files of OpenCV with libpng, and of the server's own
+//!   `encode_png`, with the same C zlib;
+//! - `tiff`: the export TIFF of tifffile with libdeflate, LZW and zstd;
+//! - `webp`: the WebP export of imagecodecs with libwebp 1.6.0.
+//!
+//! Python reaches it through `nkcolor.native_codecs`. An encoder returns its
+//! file in a `CodecBuffer` that Python frees with `nkcolor_codec_free`. On an
+//! error the buffer holds the error text in UTF-8 and the status is not zero.
+
+use std::ffi::c_void;
+use std::slice;
+
+pub mod jpeg;
+pub mod png;
+pub mod resize;
+pub mod tiff;
+pub mod webp;
+pub mod zlib;
+
+const OK: i32 = 0;
+const INVALID_POINTER: i32 = 1;
+const FAILED: i32 = 2;
+
+/// Version of the codec functions that `nkcolor.native_codecs` checks.
+#[unsafe(no_mangle)]
+pub extern "C" fn nkcolor_codecs_version() -> u32 {
+    1
+}
+
+/// Bytes that Rust allocated for Python. Free them with `nkcolor_codec_free`.
+#[repr(C)]
+pub struct CodecBuffer {
+    data: *mut u8,
+    length: usize,
+    capacity: usize,
+}
+
+impl CodecBuffer {
+    fn from_vec(mut bytes: Vec<u8>) -> CodecBuffer {
+        let buffer = CodecBuffer { data: bytes.as_mut_ptr(), length: bytes.len(), capacity: bytes.capacity() };
+        std::mem::forget(bytes);
+        buffer
+    }
+}
+
+/// Free a buffer that a codec function returned.
+///
+/// # Safety
+///
+/// `buffer` must come from a codec function and must be freed only once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_codec_free(buffer: CodecBuffer) {
+    if !buffer.data.is_null() {
+        drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.length, buffer.capacity) });
+    }
+}
+
+fn answer(out: *mut CodecBuffer, result: Result<Vec<u8>, String>) -> i32 {
+    if out.is_null() {
+        return INVALID_POINTER;
+    }
+    let (status, bytes) = match result {
+        Ok(bytes) => (OK, bytes),
+        Err(message) => (FAILED, message.into_bytes()),
+    };
+    unsafe { out.write(CodecBuffer::from_vec(bytes)) };
+    status
+}
+
+/// Reduce an 8-bit or 16-bit picture as OpenCV's `INTER_AREA` does.
+///
+/// `depth` is 8 or 16. `stride` counts samples between rows. The output is
+/// packed: `target_height` rows of `target_width * channels` samples.
+///
+/// # Safety
+///
+/// `source` must address `height` rows of `stride` samples, and `output`
+/// `target_width * target_height * channels` samples, of the given depth.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_resize_area(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    channels: usize,
+    stride: usize,
+    output: *mut c_void,
+    target_width: usize,
+    target_height: usize,
+    inverse_scale_x: f64,
+    inverse_scale_y: f64,
+) -> i32 {
+    if source.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    if width == 0 || height == 0 || channels == 0 || stride < width * channels {
+        return 3;
+    }
+    let source_len = (height - 1) * stride + width * channels;
+    let output_len = target_width * target_height * channels;
+    let result = match depth {
+        8 => {
+            let data = unsafe { slice::from_raw_parts(source as *const u8, source_len) };
+            let out = unsafe { slice::from_raw_parts_mut(output as *mut u8, output_len) };
+            let picture = resize::Picture { data, width, height, channels, stride };
+            resize::resize_area(&picture, out, target_width, target_height, inverse_scale_x, inverse_scale_y)
+        }
+        16 => {
+            let data = unsafe { slice::from_raw_parts(source as *const u16, source_len) };
+            let out = unsafe { slice::from_raw_parts_mut(output as *mut u16, output_len) };
+            let picture = resize::Picture { data, width, height, channels, stride };
+            resize::resize_area(&picture, out, target_width, target_height, inverse_scale_x, inverse_scale_y)
+        }
+        _ => return 3,
+    };
+    if result.is_err() { 3 } else { OK }
+}
+
+/// Block averages of a 16-bit picture with any number of channels: each
+/// output sample is the mean of a `step` by `step` block, rounded half to
+/// even, as `ndarray.mean` followed by `np.rint` gives. Partial blocks at
+/// the right and bottom are dropped.
+///
+/// # Safety
+///
+/// `source` must address `height` rows of `stride` samples; `output` must
+/// address `(height / step) * (width / step) * channels` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_block_average_u16(
+    source: *const u16,
+    width: usize,
+    height: usize,
+    channels: usize,
+    stride: usize,
+    step: usize,
+    output: *mut u16,
+) -> i32 {
+    if source.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    if width == 0 || height == 0 || channels == 0 || step == 0 || step > width || step > height
+        || stride < width * channels
+    {
+        return 3;
+    }
+    let data = unsafe { slice::from_raw_parts(source, (height - 1) * stride + width * channels) };
+    let out_w = width / step;
+    let out_h = height / step;
+    let out = unsafe { slice::from_raw_parts_mut(output, out_w * out_h * channels) };
+    resize::block_average(data, stride, channels, step, out, out_w, out_h);
+    OK
+}
+
+/// Encode an 8-bit RGB picture as a baseline JPEG file (libjpeg-turbo).
+///
+/// `luma_h` and `luma_v` are the luma sampling factors: (1, 1) for 4:4:4,
+/// (2, 1) for 4:2:2 and (2, 2) for 4:2:0. `optimize` is 1 for optimized
+/// Huffman tables.
+///
+/// # Safety
+///
+/// `source` must address `height` rows of `stride` bytes; `out` must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_jpeg_encode(
+    source: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    quality: i32,
+    luma_h: u32,
+    luma_v: u32,
+    optimize: u32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 || stride < width * 3 {
+        return answer(out, Err("The picture for the JPEG file is empty.".into()));
+    }
+    let data = unsafe { slice::from_raw_parts(source, (height - 1) * stride + width * 3) };
+    let picture = jpeg::Rgb8 { data, width, height, stride };
+    let options = jpeg::EncodeOptions {
+        quality,
+        luma_h: luma_h as usize,
+        luma_v: luma_v as usize,
+        optimize: optimize != 0,
+    };
+    answer(out, jpeg::encode(&picture, &options).map_err(|error| sentence(error)))
+}
+
+/// Decode a baseline JPEG file to packed 8-bit RGB (libjpeg-turbo defaults).
+///
+/// # Safety
+///
+/// `data` must address `length` bytes; `out`, `width` and `height` must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_jpeg_decode(
+    data: *const u8,
+    length: usize,
+    out: *mut CodecBuffer,
+    width: *mut usize,
+    height: *mut usize,
+) -> i32 {
+    if data.is_null() || width.is_null() || height.is_null() {
+        return answer(out, Err("The JPEG data is missing.".into()));
+    }
+    let bytes = unsafe { slice::from_raw_parts(data, length) };
+    match jpeg::decode(bytes) {
+        Ok(decoded) => {
+            unsafe {
+                width.write(decoded.width);
+                height.write(decoded.height);
+            }
+            answer(out, Ok(decoded.pixels))
+        }
+        Err(error) => answer(out, Err(sentence(error))),
+    }
+}
+
+/// An error text as a full sentence.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut result = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    if !result.ends_with('.') {
+        result.push('.');
+    }
+    result
+}
+
+/// Encode an RGB picture as a PNG file, as OpenCV 4.12 with libpng 1.6.43
+/// writes it. `depth` is 8 or 16; `filters` is a libpng filter mask, or 0
+/// for libpng's default.
+///
+/// # Safety
+///
+/// `source` must address `width * height * 3` samples of the given depth.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_png_encode(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    level: i32,
+    strategy: i32,
+    filters: u32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the PNG file is empty.".into()));
+    }
+    let count = width * height * 3;
+    let samples = match depth {
+        8 => png::Samples::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
+        16 => png::Samples::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
+        _ => return answer(out, Err("A PNG file has 8 or 16 bits per sample.".into())),
+    };
+    let options = png::LibpngOptions { level, strategy, filters: filters as u8 };
+    answer(out, png::encode_libpng(samples, width, height, 3, &options))
+}
+
+/// Encode an 8-bit RGB picture as the server's `encode_png` does.
+///
+/// # Safety
+///
+/// `source` must address `width * height * 3` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_png_encode_simple(
+    source: *const u8,
+    width: usize,
+    height: usize,
+    level: i32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the PNG file is empty.".into()));
+    }
+    let data = unsafe { slice::from_raw_parts(source, width * height * 3) };
+    answer(out, png::encode_simple(data, width, height, level))
+}
+
+/// Encode an RGB picture as the export TIFF. `compression` is 0 (none),
+/// 1 (Deflate), 2 (LZW) or 3 (Zstandard). With a path (UTF-8, not
+/// terminated), the file is written there and `out` holds nothing; without
+/// one, `out` holds the file.
+///
+/// # Safety
+///
+/// `source` must address `width * height * 3` samples of the given depth;
+/// `path` must address `path_length` bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_tiff_encode(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    compression: u32,
+    path: *const u8,
+    path_length: usize,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the TIFF file is empty.".into()));
+    }
+    let count = width * height * 3;
+    let picture = match depth {
+        8 => tiff::Picture::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
+        16 => tiff::Picture::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
+        _ => return answer(out, Err("A TIFF export has 8 or 16 bits per sample.".into())),
+    };
+    let compression = match compression {
+        0 => tiff::Compression::None,
+        1 => tiff::Compression::Deflate,
+        2 => tiff::Compression::Lzw,
+        3 => tiff::Compression::Zstd,
+        _ => return answer(out, Err("The TIFF compression is not known.".into())),
+    };
+    if path.is_null() {
+        let result = tiff::encode_tiff(picture, width, height, compression).map(|parts| parts.concat());
+        return answer(out, result);
+    }
+    let bytes = unsafe { slice::from_raw_parts(path, path_length) };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return answer(out, Err("The TIFF path is not valid text.".into()));
+    };
+    let result = tiff::write_tiff(std::path::Path::new(text), picture, width, height, compression);
+    answer(out, result.map(|()| Vec::new()))
+}
+
+/// Encode an 8-bit RGB picture as a WebP file (imagecodecs settings).
+///
+/// # Safety
+///
+/// `source` must address `height` rows of `stride` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_webp_encode(
+    source: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    quality: f32,
+    method: i32,
+    lossless: u32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 || stride < width * 3 {
+        return answer(out, Err("The picture for the WebP file is empty.".into()));
+    }
+    let data = unsafe { slice::from_raw_parts(source, (height - 1) * stride + width * 3) };
+    answer(out, webp::encode(data, width, height, stride, quality, method, lossless != 0))
+}

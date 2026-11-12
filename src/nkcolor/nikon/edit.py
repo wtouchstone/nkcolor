@@ -26,6 +26,7 @@ from nkcolor.image import (
     normalize_curve,
     rgb16_to_rgb8,
 )
+from nkcolor import native_codecs
 from nkcolor.native_core import file_backed, get_native_core
 
 from nkcolor.capture import CaptureBundle, to_nikon_exposures
@@ -105,15 +106,9 @@ def _infrared_pyramid(
         if step == 1:
             result[name] = plane
             continue
-        reduced_height = height // step * step
-        reduced_width = width // step * step
-        averaged = plane[:reduced_height, :reduced_width].reshape(
-            reduced_height // step,
-            step,
-            reduced_width // step,
-            step,
-        ).mean((1, 3))
-        result[name] = np.rint(averaged).astype(np.uint16)
+        # The rounded block mean, in the native library (exact; the
+        # reference is ``nkcolor.codecs_reference.block_average``).
+        result[name] = native_codecs.block_average(plane, step)
     return result
 
 
