@@ -206,6 +206,19 @@ def test_preview_jpeg_matches_the_large_picture_path(native):
 
 
 @needs_imagecodecs
+@pytest.mark.parametrize("chroma", ["444", "422"])
+@pytest.mark.parametrize("seed", range(20))
+def test_preview_jpeg_with_more_colour_detail_matches_imagecodecs(native, seed, chroma):
+    # Full detail previews: 4:4:4 with the standard tables (2026-11-11)
+    rng = np.random.default_rng(200 + seed)
+    image = _picture(seed, (int(rng.integers(1, 150)), int(rng.integers(1, 150)), 3), np.uint8,
+                     smooth=seed % 4 != 0)
+    for quality in (1, 95, int(rng.integers(1, 101)), 100):
+        assert native_codecs.encode_jpeg(image, quality, chroma) == \
+            reference.encode_jpeg(image, quality, chroma)
+
+
+@needs_imagecodecs
 @pytest.mark.parametrize("chroma", ["444", "422", "420"])
 @pytest.mark.parametrize("seed", range(20))
 def test_export_jpeg_matches_imagecodecs(native, seed, chroma):

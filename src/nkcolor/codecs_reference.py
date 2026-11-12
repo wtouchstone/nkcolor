@@ -48,10 +48,18 @@ def block_average(plane: np.ndarray, step: int) -> np.ndarray:
     return np.rint(averaged).astype(np.uint16)
 
 
-def encode_jpeg(rgb8: np.ndarray, quality: int = 92) -> bytes:
+def encode_jpeg(rgb8: np.ndarray, quality: int = 92, chroma: str = "420") -> bytes:
     """``image_primitives.encode_jpeg``: OpenCV below 128 MB, imagecodecs
-    above (both give 4:2:0 with the standard Huffman tables)."""
+    above (both give 4:2:0 with the standard Huffman tables). More colour
+    detail ("444", "422") is imagecodecs with the standard tables."""
     pixels = np.ascontiguousarray(rgb8, dtype=np.uint8)
+    if str(chroma) != "420":
+        return bytes(
+            imagecodecs.jpeg8_encode(
+                pixels, level=int(quality), colorspace="RGB", outcolorspace="YCbCr",
+                subsampling=str(chroma), optimize=False,
+            )
+        )
     if imagecodecs is not None and pixels.nbytes >= 128 * 1024 * 1024:
         return bytes(
             imagecodecs.jpeg8_encode(pixels, level=quality, colorspace="RGB", outcolorspace="YCbCr")

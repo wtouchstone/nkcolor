@@ -228,18 +228,22 @@ def block_average(plane: np.ndarray, step: int) -> np.ndarray:
 _CHROMA = {"444": (1, 1), "422": (2, 1), "420": (2, 2)}
 
 
-def encode_jpeg(rgb8: np.ndarray, quality: int = 92) -> bytes:
-    """A preview or thumbnail JPEG: 4:2:0, standard Huffman tables, as
-    OpenCV and imagecodecs wrote it with libjpeg-turbo."""
+def encode_jpeg(rgb8: np.ndarray, quality: int = 92, chroma: str = "420") -> bytes:
+    """A preview or thumbnail JPEG: standard Huffman tables, as OpenCV and
+    imagecodecs wrote it with libjpeg-turbo. 4:2:0 unless ``chroma`` asks
+    for more colour detail ("444" or "422")."""
+    if str(chroma) not in _CHROMA:
+        raise ValueError("JPEG colour detail must be 444, 422 or 420")
     core = get_native_core(JPEG)
     if core is None:
-        return reference.encode_jpeg(rgb8, quality)
+        return reference.encode_jpeg(rgb8, quality, chroma)
     # The reference casts any input to uint8 first; so does this.
     pixels = _rgb(np.ascontiguousarray(rgb8, dtype=np.uint8))
     height, width = pixels.shape[:2]
+    luma_h, luma_v = _CHROMA[str(chroma)]
     return _call(
         core, "nkcolor_jpeg_encode", pixels.ctypes.data, width, height, width * 3,
-        int(quality), 2, 2, 0,
+        int(quality), luma_h, luma_v, 0,
     )
 
 
