@@ -15,6 +15,7 @@ from typing import Dict, List, Mapping, Optional, TYPE_CHECKING
 import numpy as np
 import tifffile
 
+from . import native_formats
 from .native_core import get_native_core
 
 if TYPE_CHECKING:
@@ -296,13 +297,18 @@ class CaptureBundle:
             else:
                 if self.scan_source is None:
                     raise RuntimeError("the packed TIFF has no source path")
-                self.verification_store.verify(
+                # One native call checks the members and the pixels and
+                # writes the receipt (2026-11-11).
+                self.verification_store.verify_packed(
                     self.scan_source,
                     reader.identity.descriptor_sha256,
-                    verify_packed,
+                    reader,
                 )
             return
         hashes = self.manifest.get("sha256", {})
+        if native_formats.native_for(native_formats.CAPTURE_FILES) is not None:
+            self._verify_files_native(hashes)
+            return
         if not isinstance(hashes, dict) or not hashes:
             raise ValueError("capture manifest has no file hashes")
         for relative, expected in hashes.items():
@@ -323,6 +329,39 @@ class CaptureBundle:
             actual = _sha256(path)
             if actual != expected:
                 raise ValueError(f"capture file hash mismatch: {relative}")
+
+    def _verify_files_native(self, hashes: object) -> None:
+        """The file-hash loop of ``verify`` in the native library. Each
+        ``path`` error is kept and raised when the loop reaches its file, as
+        in the Python loop."""
+        items: List[Dict[str, object]] = []
+        errors: List[Optional[BaseException]] = []
+        if isinstance(hashes, dict):
+            for relative, expected in hashes.items():
+                scan = self.manifest.get("scan", {})
+                item: Dict[str, object] = {"relative": relative, "expected": expected}
+                error: Optional[BaseException] = None
+                if (
+                    self.scan_source is not None
+                    and isinstance(scan, dict)
+                    and str(relative) == scan.get("file")
+                ):
+                    item["path"] = str(self.scan_source)
+                    item["scan_source"] = True
+                else:
+                    try:
+                        item["path"] = str(self.path(str(relative)))
+                    except Exception as raised:  # noqa: BLE001 - raised in order below
+                        item["path"] = None
+                        error = raised
+                items.append(item)
+                errors.append(error)
+        native_formats.call(
+            native_formats.CAPTURE_FILES,
+            "verify_folder",
+            {"items": items, "scan_source_sha256": self.scan_source_sha256},
+            deferred=errors,
+        )
 
 
 def package_nkscan_frame(

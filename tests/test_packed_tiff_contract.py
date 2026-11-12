@@ -21,6 +21,7 @@ import pytest
 import tifffile
 
 from nkcolor.capture import CaptureBundle, FORMAT
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.packed_tiff import (
     PACKED_FORMAT,
     PACKED_MAGIC,
@@ -212,9 +213,18 @@ def test_writer_locks_visible_tiff_private_tag_and_embedded_archive(tmp_path):
     assert np.array_equal(pixels, pixels_before)
 
 
+@pytest.fixture
+def python_reference():
+    """Run the Python reference: the test replaces its internal calls."""
+    with python_reference_for_tests():
+        yield
+
+
 @pytest.mark.parametrize("failure_stage", ["write", "publish"])
-def test_writer_failure_removes_its_temporary_file(tmp_path, monkeypatch, failure_stage):
-    import nkcolor.packed_tiff as packed_module
+def test_writer_failure_removes_its_temporary_file(
+    tmp_path, monkeypatch, failure_stage, python_reference
+):
+    import nkcolor.packed_tiff_reference as packed_module
 
     bundle, _pixels, app = _synthetic_capture(tmp_path)
     source_before = _tree_snapshot(bundle.root)
@@ -249,3 +259,24 @@ def test_writer_failure_removes_its_temporary_file(tmp_path, monkeypatch, failur
     assert not destination.exists()
     assert _tree_snapshot(bundle.root) == source_before
     assert _tree_snapshot(app) == app_before
+
+
+def test_native_writer_failure_removes_its_temporary_file(tmp_path):
+    """The native writer stops on a scan that ends early and leaves nothing."""
+    bundle, _pixels, app = _synthetic_capture(tmp_path)
+    scan = bundle.root / "scan.tiff"
+    with tifffile.TiffFile(scan) as handle:
+        strip_end = handle.pages[0].dataoffsets[0] + handle.pages[0].databytecounts[0]
+    scan.write_bytes(scan.read_bytes()[: strip_end - 4])
+    manifest = dict(bundle.manifest)
+    manifest["sha256"] = dict(manifest["sha256"], **{"scan.tiff": _sha256_bytes(scan.read_bytes())})
+    bundle = CaptureBundle(bundle.root, manifest)
+    output = tmp_path / "output"
+    output.mkdir()
+    destination = output / "failed.tiff"
+
+    with pytest.raises(ValueError):
+        pack_capture_tiff(bundle, destination, app_metadata=app)
+
+    assert list(output.iterdir()) == []
+    assert not destination.exists()

@@ -13,13 +13,22 @@ import numpy as np
 import pytest
 import tifffile
 
-import nkcolor.member_cache as member_cache
+import nkcolor.member_cache_reference as member_cache_reference
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.member_cache import PackedTiffMemberCache
 from nkcolor.packed_reader import PackedTiffReader
 from nkcolor.packed_tiff import PACKED_FORMAT, PACKED_MAGIC, PACKED_TIFF_TAG
 
 
 MEMBER_NAME = "nikon-metadata/evidence/tiny.bin"
+
+
+@pytest.fixture
+def python_reference():
+    """Run the Python reference: the test watches or replaces its internal
+    calls. The native code gives the same files (``test_packed_native_parity.py``)."""
+    with python_reference_for_tests():
+        yield
 
 
 def _pixel_hash(image: np.ndarray) -> str:
@@ -199,7 +208,7 @@ def test_a_stale_reader_cannot_return_a_cached_member(tmp_path):
 
 
 def test_concurrent_callers_read_once_and_publish_one_complete_file(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, python_reference
 ):
     body = b"concurrent member"
     reader = _reader(tmp_path, body)
@@ -228,7 +237,41 @@ def test_concurrent_callers_read_once_and_publish_one_complete_file(
     assert not list((tmp_path / "cache").rglob("*.tmp"))
 
 
-def test_a_failed_atomic_replace_leaves_no_partial_target(tmp_path, monkeypatch):
+def test_native_concurrent_callers_publish_one_complete_file(tmp_path):
+    body = b"concurrent member"
+    reader = _reader(tmp_path, body)
+    cache = PackedTiffMemberCache(tmp_path / "cache")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(
+                lambda _index: cache.materialize(reader, MEMBER_NAME), range(24)
+            )
+        )
+
+    assert all(result == results[0] for result in results)
+    assert results[0].read_bytes() == body
+    assert len(list((tmp_path / "cache").rglob("*.member"))) == 1
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+
+
+def test_native_failed_publish_leaves_no_partial_target(tmp_path):
+    reader = _reader(tmp_path)
+    cache = PackedTiffMemberCache(tmp_path / "cache")
+    target = cache.target_path(reader, MEMBER_NAME)
+    # A folder in the target's place makes the final rename fail.
+    (target / "occupied").mkdir(parents=True)
+
+    with pytest.raises(OSError):
+        cache.materialize(reader, MEMBER_NAME)
+
+    assert not target.is_file()
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+
+
+def test_a_failed_atomic_replace_leaves_no_partial_target(
+    tmp_path, monkeypatch, python_reference
+):
     reader = _reader(tmp_path)
     cache = PackedTiffMemberCache(tmp_path / "cache")
     target = cache.target_path(reader, MEMBER_NAME)
@@ -236,7 +279,7 @@ def test_a_failed_atomic_replace_leaves_no_partial_target(tmp_path, monkeypatch)
     def fail_replace(*_args):
         raise OSError("replace failed")
 
-    monkeypatch.setattr(member_cache.os, "replace", fail_replace)
+    monkeypatch.setattr(member_cache_reference.os, "replace", fail_replace)
     with pytest.raises(OSError, match="replace failed"):
         cache.materialize(reader, MEMBER_NAME)
 

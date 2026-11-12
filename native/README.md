@@ -34,6 +34,16 @@ within 0.0002 and the corrected picture within 32 of 65535. It uses at most
 two threads (`parallel::run_small`). Run `pytest tests/test_lens_fringe_native.py`
 for the comparison.
 
+`formats/` (2026-11-11) reads, checks and writes the packed TIFF. It holds
+the reader and the writer of `nkcolor.packed_tiff` and
+`nkcolor.packed_reader`, the member cache, the verification receipts and the
+file hashes of a capture folder. Python calls it through one C entry point,
+`nkcolor_formats_call`, from `nkcolor.native_formats`. It copies the parts of
+Python's `json` and `zipfile` and of `tifffile` that these files use, so the
+files it writes are the same bytes as the Python reference writes. Reads go
+in bounded 4 MiB blocks; no file is loaded whole. Run
+`pytest tests/test_packed_native_parity.py` for the comparison.
+
 Run the Rust component tests with `cargo test --release`. Run the cross-language
 tests with `pytest tests/test_native_core.py`. Run the performance comparison
 with `python tools/benchmark_native_core.py`.

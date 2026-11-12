@@ -59,6 +59,18 @@ _PRECALIBRATION_FUNCTIONS = (
     "nkcolor_meter_percentiles_f32",
 )
 _CMS_FUNCTIONS = ("nkcolor_cml4_apply", "nkcolor_cml4_apply_variant")
+#: Packed TIFF file formats (2026-11-11), called through ``native_formats``.
+_FORMATS_FUNCTIONS = ("nkcolor_formats_call", "nkcolor_formats_free", "nkcolor_formats_version")
+#: File-format interface version that this bridge needs.
+FORMATS_VERSION = 1
+
+
+class _FormatsBuffer(ctypes.Structure):
+    _fields_ = (
+        ("data", ctypes.c_void_p),
+        ("length", ctypes.c_size_t),
+        ("capacity", ctypes.c_size_t),
+    )
 
 
 class NativeCoreUnavailable(RuntimeError):
@@ -338,6 +350,10 @@ class NativeCore:
         self.fringe = getattr(self.library, "nkcolor_fringe_measure", None) is not None
         if self.fringe:
             self._bind_fringe()
+        # Packed TIFF reader and writer, member cache and verification
+        # receipts (2026-11-11). The server has no Python path for them.
+        self._require(_FORMATS_FUNCTIONS)
+        self._bind_formats()
 
     def _bind_fringe(self) -> None:
         size, i64 = ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)
@@ -354,6 +370,37 @@ class NativeCore:
             function = getattr(self.library, name)
             function.argtypes = argtypes
             function.restype = ctypes.c_int
+
+    def _bind_formats(self) -> None:
+        self.library.nkcolor_formats_version.restype = ctypes.c_uint32
+        version = int(self.library.nkcolor_formats_version())
+        if version != FORMATS_VERSION:
+            raise ValueError(
+                f"The library has file-format version {version}, and this server needs "
+                f"version {FORMATS_VERSION}."
+            )
+        self.library.nkcolor_formats_call.argtypes = (
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_FormatsBuffer),
+        )
+        self.library.nkcolor_formats_call.restype = ctypes.c_int32
+        self.library.nkcolor_formats_free.argtypes = (_FormatsBuffer,)
+        self.library.nkcolor_formats_free.restype = None
+
+    def formats_call(self, op: str, request: bytes, progress=None):
+        """Run one file-format operation (``native_formats``). Returns the
+        status and the framed answer."""
+        answer = _FormatsBuffer()
+        name = op.encode("ascii")
+        callback = None if progress is None else ctypes.cast(progress, ctypes.c_void_p)
+        status = self.library.nkcolor_formats_call(
+            name, len(name), request, len(request), callback, None, ctypes.byref(answer)
+        )
+        try:
+            data = ctypes.string_at(answer.data, answer.length) if answer.data else b""
+        finally:
+            self.library.nkcolor_formats_free(answer)
+        return int(status), data
 
     def _require(self, names: Iterable[str]) -> None:
         """Refuse a library that lacks one of ``names``."""

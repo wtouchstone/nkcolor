@@ -8,11 +8,21 @@ from pathlib import Path
 import pytest
 
 import nkcolor.verification_cache as verification_cache
+import nkcolor.verification_cache_reference as verification_cache_reference
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.verification_cache import (
     FileObservation,
     RECEIPT_FORMAT,
     VerificationReceiptStore,
 )
+
+
+@pytest.fixture
+def python_reference():
+    """Run the Python reference: the test watches or replaces its internal
+    calls. The native code gives the same files (``test_packed_native_parity.py``)."""
+    with python_reference_for_tests():
+        yield
 
 
 def _source(tmp_path: Path, contents: bytes = b"packed tiff bytes") -> Path:
@@ -161,14 +171,34 @@ def test_oversized_receipt_is_invalidated_without_reading_it(tmp_path, monkeypat
     assert not path.exists()
 
 
-def test_failed_atomic_replace_keeps_the_prior_receipt_and_removes_temporary_file(tmp_path, monkeypatch):
+def test_native_failed_write_keeps_the_prior_receipt_and_leaves_no_temporary_file(tmp_path):
+    source = _source(tmp_path)
+    store = VerificationReceiptStore(tmp_path / "receipts")
+    first = store.verify(source, "content-a", lambda: {"version": 1})
+    receipt_path = store.receipt_path(source, "content-a")
+    original = receipt_path.read_bytes()
+    receipt_path.parent.chmod(0o500)
+    try:
+        with pytest.raises(OSError):
+            store.verify(source, "content-a", lambda: {"version": 2}, force=True)
+    finally:
+        receipt_path.parent.chmod(0o700)
+
+    assert receipt_path.read_bytes() == original
+    assert store.lookup(source, "content-a") == first
+    assert not list(receipt_path.parent.glob("*.tmp"))
+
+
+def test_failed_atomic_replace_keeps_the_prior_receipt_and_removes_temporary_file(
+    tmp_path, monkeypatch, python_reference
+):
     source = _source(tmp_path)
     store = VerificationReceiptStore(tmp_path / "receipts")
     first = store.verify(source, "content-a", lambda: {"version": 1})
     receipt_path = store.receipt_path(source, "content-a")
     original = receipt_path.read_bytes()
 
-    monkeypatch.setattr(verification_cache.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("replace failed")))
+    monkeypatch.setattr(verification_cache_reference.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("replace failed")))
     with pytest.raises(OSError, match="replace failed"):
         store.verify(source, "content-a", lambda: {"version": 2}, force=True)
 

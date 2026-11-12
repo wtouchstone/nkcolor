@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import tifffile
 
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.packed_reader import PackedTiffReader
 from nkcolor.packed_tiff import (
     PACKED_FORMAT,
@@ -15,6 +16,14 @@ from nkcolor.packed_tiff import (
     PACKED_TIFF_TAG,
     read_packed_tiff,
 )
+
+
+@pytest.fixture
+def python_reference():
+    """Run the Python reference. These tests watch its internal calls; the
+    native reader gives the same results (``test_packed_native_parity.py``)."""
+    with python_reference_for_tests():
+        yield
 
 
 def _pixel_hash(image: np.ndarray) -> str:
@@ -92,7 +101,7 @@ def _write_fixture(
 
 
 def test_open_reads_only_metadata_and_never_decodes_pixels_or_tag_value(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, python_reference
 ):
     path = tmp_path / "lazy.tiff"
     _write_fixture(path)
@@ -142,7 +151,7 @@ def test_compatibility_reader_does_not_materialize_the_private_tag(tmp_path, mon
 
 @pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
 def test_selective_member_read_supports_stored_and_compressed_archives(
-    tmp_path, monkeypatch, compression
+    tmp_path, monkeypatch, compression, python_reference
 ):
     path = tmp_path / f"packed-{compression}.tiff"
     _pixels, evidence, _small = _write_fixture(path, compression=compression)
@@ -158,6 +167,19 @@ def test_selective_member_read_supports_stored_and_compressed_archives(
 
     assert reader.read_member("nikon-metadata/evidence/large.bin") == evidence
     assert opened == ["nikon-metadata/evidence/large.bin"]
+    assert reader.members["nikon-metadata/evidence/large.bin"].compression == compression
+    assert reader.identity.path == str(path.resolve())
+    assert reader.identity.size == path.stat().st_size
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_native_member_read_supports_stored_and_compressed_archives(tmp_path, compression):
+    path = tmp_path / f"packed-{compression}.tiff"
+    _pixels, evidence, _small = _write_fixture(path, compression=compression)
+
+    reader = PackedTiffReader.open(path)
+
+    assert reader.read_member("nikon-metadata/evidence/large.bin") == evidence
     assert reader.members["nikon-metadata/evidence/large.bin"].compression == compression
     assert reader.identity.path == str(path.resolve())
     assert reader.identity.size == path.stat().st_size
@@ -194,7 +216,9 @@ def test_member_verification_finds_hash_corruption_and_can_be_disabled(tmp_path)
         reader.verify_all(include_pixels=False)
 
 
-def test_verify_all_streams_member_bodies_in_bounded_reads(tmp_path, monkeypatch):
+def test_verify_all_streams_member_bodies_in_bounded_reads(
+    tmp_path, monkeypatch, python_reference
+):
     path = tmp_path / "streamed.tiff"
     _write_fixture(path, compression=zipfile.ZIP_DEFLATED)
     reader = PackedTiffReader.open(path)
@@ -214,7 +238,7 @@ def test_verify_all_streams_member_bodies_in_bounded_reads(tmp_path, monkeypatch
     assert max(requested_sizes) <= 1024 * 1024
 
 
-def test_verify_all_optionally_verifies_visible_pixels(tmp_path, monkeypatch):
+def test_verify_all_optionally_verifies_visible_pixels(tmp_path, monkeypatch, python_reference):
     path = tmp_path / "bad-pixel-hash.tiff"
     _write_fixture(path, bad_pixel_hash=True)
     reader = PackedTiffReader.open(path)
@@ -231,6 +255,16 @@ def test_verify_all_optionally_verifies_visible_pixels(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="packed TIFF pixel hash mismatch"):
         reader.verify_all(include_pixels=True)
     assert decoded == [0]
+
+
+def test_native_verify_all_checks_pixels_only_when_asked(tmp_path):
+    path = tmp_path / "bad-pixel-hash.tiff"
+    _write_fixture(path, bad_pixel_hash=True)
+    reader = PackedTiffReader.open(path)
+
+    reader.verify_all(include_pixels=False)
+    with pytest.raises(ValueError, match="packed TIFF pixel hash mismatch"):
+        reader.verify_all(include_pixels=True)
 
 
 @pytest.mark.parametrize(

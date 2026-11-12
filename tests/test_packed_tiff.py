@@ -13,6 +13,7 @@ import pytest
 import tifffile
 
 from nkcolor.capture import CaptureBundle, package_nkscan_frame
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.nikon import NikonEditSession
 from nkcolor.packed_tiff import (
     PACKED_MAGIC,
@@ -24,6 +25,13 @@ from nkcolor.packed_tiff import (
     reduce_packed_tiff,
     unpack_packed_tiff,
 )
+
+
+@pytest.fixture
+def python_reference():
+    """Run the Python reference: the test replaces its internal calls."""
+    with python_reference_for_tests():
+        yield
 
 
 def _write_packed_payload(source: Path, destination: Path, entries) -> None:
@@ -106,10 +114,10 @@ def test_packed_tiff_has_one_interleaved_rgbi_image_and_verified_sidecar(tmp_pat
 
 
 def test_rgbi_interleave_map_is_closed_before_temporary_directory_cleanup(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, python_reference
 ):
     """Windows must release pixels.dat before TemporaryDirectory removes it."""
-    import nkcolor.packed_tiff as packed_module
+    import nkcolor.packed_tiff_reference as packed_module
 
     roll = tmp_path / "source-roll"
     roll.mkdir()
@@ -156,8 +164,12 @@ def test_rgbi_interleave_map_is_closed_before_temporary_directory_cleanup(
         pack_capture_tiff(bundle, tmp_path / "failed-packed.tiff")
 
 
-def test_packing_reports_progress_without_rereading_the_finished_image(tmp_path, monkeypatch):
+@pytest.mark.parametrize("implementation", ["native", "reference"])
+def test_packing_reports_progress_without_rereading_the_finished_image(
+    tmp_path, monkeypatch, implementation
+):
     import nkcolor.packed_tiff as packed_module
+    import nkcolor.packed_tiff_reference as reference_module
 
     roll = tmp_path / "source-roll"
     roll.mkdir()
@@ -169,11 +181,20 @@ def test_packing_reports_progress_without_rereading_the_finished_image(tmp_path,
         raise AssertionError("packing reread the completed image")
 
     monkeypatch.setattr(packed_module, "read_packed_tiff", unexpected_read)
-    packed = pack_capture_tiff(
-        bundle,
-        packed_path,
-        progress=lambda value, detail: reports.append((value, detail)),
-    )
+    monkeypatch.setattr(reference_module, "read_packed_tiff", unexpected_read)
+    if implementation == "reference":
+        with python_reference_for_tests():
+            packed = pack_capture_tiff(
+                bundle,
+                packed_path,
+                progress=lambda value, detail: reports.append((value, detail)),
+            )
+    else:
+        packed = pack_capture_tiff(
+            bundle,
+            packed_path,
+            progress=lambda value, detail: reports.append((value, detail)),
+        )
 
     assert packed.path == packed_path
     assert reports == [
@@ -196,9 +217,9 @@ def test_packing_reports_progress_without_rereading_the_finished_image(tmp_path,
 
 
 def test_packing_progress_reports_hash_completion_only_after_hash_returns(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, python_reference
 ):
-    import nkcolor.packed_tiff as packed_module
+    import nkcolor.packed_tiff_reference as packed_module
 
     roll = tmp_path / "source-roll"
     roll.mkdir()
@@ -219,6 +240,25 @@ def test_packing_progress_reports_hash_completion_only_after_hash_returns(
 
     assert reports[-1] == (0.46, "hashing scan pixels")
     assert all(detail != "hashed scan pixels" for _value, detail in reports)
+
+
+def test_native_packing_stops_when_progress_raises(tmp_path):
+    """An exception in the progress callback stops the native writer, as it
+    stops the reference, and leaves no file."""
+    roll = tmp_path / "source-roll"
+    roll.mkdir()
+    bundle = _capture(roll)
+    destination = tmp_path / "out" / "packed.tiff"
+
+    def progress(value, detail):
+        if detail == "interleaving infrared":
+            raise RuntimeError("stop here")
+
+    with pytest.raises(RuntimeError, match="stop here"):
+        pack_capture_tiff(bundle, destination, progress=progress)
+
+    assert not destination.exists()
+    assert list(destination.parent.iterdir()) == []
 
 
 def test_capture_bundle_reads_a_packed_tiff_directly(tmp_path):

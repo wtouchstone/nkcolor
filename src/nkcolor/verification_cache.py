@@ -1,166 +1,57 @@
-"""Persistent receipts for completed packed-file verification."""
+"""Persistent receipts for completed packed-file verification.
+
+The store runs in the native library (2026-11-11, ``native/src/formats``),
+with the same receipt files and JSON bytes as the Python reference in
+``verification_cache_reference``. A test can select the reference with
+``native_core.python_reference_for_tests()``.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import hashlib
 import json
-import os
 from pathlib import Path
 import threading
-import time
-from types import MappingProxyType
 from typing import Callable, Dict, Mapping, Optional
-import uuid
+
+from . import native_formats
+from .native_formats import VERIFICATION_RECEIPTS
+from . import verification_cache_reference as _reference
+from .verification_cache_reference import (
+    MAX_RECEIPT_BYTES,
+    RECEIPT_FORMAT,
+    FileObservation,
+    VerificationReceipt,
+    _freeze,
+    _thaw,
+)
+
+__all__ = [
+    "MAX_RECEIPT_BYTES",
+    "RECEIPT_FORMAT",
+    "FileObservation",
+    "VerificationReceipt",
+    "VerificationReceiptStore",
+]
 
 
-RECEIPT_FORMAT = "nkcolor-verification-receipt-v1"
-MAX_RECEIPT_BYTES = 1024 * 1024
-
-
-def _freeze(value: object, name: str = "receipt value") -> object:
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        if not (float("-inf") < value < float("inf")):
-            raise ValueError(f"{name} must contain finite numbers")
-        return value
-    if isinstance(value, Mapping):
-        if not all(isinstance(key, str) for key in value):
-            raise TypeError(f"{name} keys must be strings")
-        return MappingProxyType(
-            {key: _freeze(item, f"{name}.{key}") for key, item in value.items()}
-        )
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze(item, name) for item in value)
-    raise TypeError(f"{name} must contain JSON values")
-
-
-def _thaw(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {key: _thaw(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_thaw(item) for item in value]
-    return value
-
-
-def _integer(value: object, name: str) -> int:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer")
-    try:
-        result = int(value)
-    except (TypeError, ValueError, OverflowError):
-        raise TypeError(f"{name} must be an integer") from None
-    if isinstance(value, float) and value != result:
-        raise TypeError(f"{name} must be an integer")
-    if result < 0:
-        raise ValueError(f"{name} must not be negative")
-    return result
-
-
-def _content_id(value: object) -> str:
-    if not isinstance(value, str):
-        raise TypeError("declared content ID must be a string")
-    result = value.strip()
-    if not result:
-        raise ValueError("declared content ID must not be empty")
-    if len(result) > 1024:
-        raise ValueError("declared content ID is too long")
-    return result
-
-
-@dataclass(frozen=True)
-class FileObservation:
-    path: str
-    device: int
-    inode: int
-    size: int
-    mtime_ns: int
-    ctime_ns: int
-
-    @classmethod
-    def capture(cls, path: Path) -> "FileObservation":
-        resolved = Path(path).expanduser().resolve(strict=True)
-        if not resolved.is_file():
-            raise FileNotFoundError(resolved)
-        status = resolved.stat()
-        return cls(
-            path=str(resolved),
-            device=int(status.st_dev),
-            inode=int(status.st_ino),
-            size=int(status.st_size),
-            mtime_ns=int(status.st_mtime_ns),
-            ctime_ns=int(status.st_ctime_ns),
-        )
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "FileObservation":
-        if not isinstance(value, Mapping):
-            raise TypeError("receipt file observation must be an object")
-        required = ("path", "device", "inode", "size", "mtime_ns", "ctime_ns")
-        if any(name not in value for name in required):
-            raise ValueError("receipt file observation is incomplete")
-        path = value["path"]
-        if not isinstance(path, str) or not path:
-            raise ValueError("receipt file observation path must not be empty")
-        return cls(
-            path=path,
-            device=_integer(value["device"], "receipt device"),
-            inode=_integer(value["inode"], "receipt inode"),
-            size=_integer(value["size"], "receipt size"),
-            mtime_ns=_integer(value["mtime_ns"], "receipt modification time"),
-            ctime_ns=_integer(value["ctime_ns"], "receipt change time"),
-        )
-
-    def to_mapping(self) -> Dict[str, object]:
-        return {
-            "path": self.path,
-            "device": self.device,
-            "inode": self.inode,
-            "size": self.size,
-            "mtime_ns": self.mtime_ns,
-            "ctime_ns": self.ctime_ns,
-        }
-
-
-@dataclass(frozen=True)
-class VerificationReceipt:
-    observation: FileObservation
-    declared_content_id: str
-    verified_at_ns: int
-    details: Mapping[str, object] = field(
-        default_factory=lambda: MappingProxyType({})
+def _receipt(mapping: Optional[Mapping[str, object]]) -> Optional[VerificationReceipt]:
+    """A receipt from the native answer, which the native code has checked."""
+    if mapping is None:
+        return None
+    observation = dict(mapping["observation"])
+    return VerificationReceipt(
+        observation=FileObservation(
+            path=str(observation["path"]),
+            device=int(observation["device"]),
+            inode=int(observation["inode"]),
+            size=int(observation["size"]),
+            mtime_ns=int(observation["mtime_ns"]),
+            ctime_ns=int(observation["ctime_ns"]),
+        ),
+        declared_content_id=str(mapping["declared_content_id"]),
+        verified_at_ns=int(mapping["verified_at_ns"]),
+        details=_freeze(mapping.get("details", {}), "verification receipt details"),
     )
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "VerificationReceipt":
-        if not isinstance(value, Mapping):
-            raise TypeError("verification receipt must be an object")
-        if value.get("format") != RECEIPT_FORMAT:
-            raise ValueError("unsupported verification receipt format")
-        if "observation" not in value or "declared_content_id" not in value:
-            raise ValueError("verification receipt is incomplete")
-        verified_at_ns = _integer(value.get("verified_at_ns"), "verification time")
-        details = value.get("details", {})
-        if not isinstance(details, Mapping):
-            raise TypeError("verification receipt details must be an object")
-        frozen_details = _freeze(details, "verification receipt details")
-        assert isinstance(frozen_details, Mapping)
-        return cls(
-            observation=FileObservation.from_mapping(value["observation"]),
-            declared_content_id=_content_id(value["declared_content_id"]),
-            verified_at_ns=verified_at_ns,
-            details=frozen_details,
-        )
-
-    def to_mapping(self) -> Dict[str, object]:
-        return {
-            "format": RECEIPT_FORMAT,
-            "observation": self.observation.to_mapping(),
-            "declared_content_id": self.declared_content_id,
-            "verified_at_ns": self.verified_at_ns,
-            "details": _thaw(self.details),
-        }
 
 
 class VerificationReceiptStore:
@@ -170,67 +61,46 @@ class VerificationReceiptStore:
     _locks: Dict[str, threading.Lock] = {}
 
     def __init__(self, root: Path):
-        self.root = Path(root).expanduser().resolve()
+        if native_formats.native_for(VERIFICATION_RECEIPTS) is None:
+            self._reference = _reference.VerificationReceiptStore(root)
+            self.root = self._reference.root
+            return
+        self._reference = None
+        answer, _data = native_formats.call(
+            VERIFICATION_RECEIPTS, "cache_root", {"root": native_formats.path_text(root)}
+        )
+        self.root = Path(answer["path"])
 
     @classmethod
     def _lock_for(cls, key: str) -> threading.Lock:
         with cls._locks_guard:
             return cls._locks.setdefault(key, threading.Lock())
 
-    @staticmethod
-    def _key(observation: FileObservation, declared_content_id: str) -> str:
-        identity = {
-            "observation": observation.to_mapping(),
-            "declared_content_id": _content_id(declared_content_id),
-        }
-        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
+    def _call(self, op: str, **fields):
+        answer, _data = native_formats.call(
+            VERIFICATION_RECEIPTS, op, {"root": str(self.root), **fields}
         )
-        return hashlib.sha256(encoded).hexdigest()
+        return answer
 
     def receipt_path(self, path: Path, declared_content_id: str) -> Path:
-        observation = FileObservation.capture(path)
-        key = self._key(observation, declared_content_id)
-        return self.root / key[:2] / f"{key}.json"
-
-    def _path_for(self, observation: FileObservation, declared_content_id: str) -> Path:
-        key = self._key(observation, declared_content_id)
-        return self.root / key[:2] / f"{key}.json"
-
-    @staticmethod
-    def _invalidate(path: Path) -> None:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-
-    def _lookup_observation(
-        self, observation: FileObservation, declared_content_id: str
-    ) -> Optional[VerificationReceipt]:
-        receipt_path = self._path_for(observation, declared_content_id)
-        try:
-            if receipt_path.stat().st_size > MAX_RECEIPT_BYTES:
-                self._invalidate(receipt_path)
-                return None
-            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-            receipt = VerificationReceipt.from_mapping(payload)
-        except FileNotFoundError:
-            return None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
-            self._invalidate(receipt_path)
-            return None
-        if (
-            receipt.observation != observation
-            or receipt.declared_content_id != declared_content_id
-        ):
-            self._invalidate(receipt_path)
-            return None
-        return receipt
+        if self._reference is not None:
+            return self._reference.receipt_path(path, declared_content_id)
+        answer = self._call(
+            "receipt_path",
+            path=native_formats.path_text(path),
+            content_id=declared_content_id,
+        )
+        return Path(answer["path"])
 
     def lookup(self, path: Path, declared_content_id: str) -> Optional[VerificationReceipt]:
-        content_id = _content_id(declared_content_id)
-        observation = FileObservation.capture(path)
-        return self._lookup_observation(observation, content_id)
+        if self._reference is not None:
+            return self._reference.lookup(path, declared_content_id)
+        answer = self._call(
+            "receipt_lookup",
+            path=native_formats.path_text(path),
+            content_id=declared_content_id,
+        )
+        return _receipt(answer["receipt"])
 
     def verify(
         self,
@@ -241,69 +111,54 @@ class VerificationReceiptStore:
         force: bool = False,
     ) -> VerificationReceipt:
         """Run verifier on a miss and publish only after it returns successfully."""
-        content_id = _content_id(declared_content_id)
-        observation = FileObservation.capture(path)
-        receipt_path = self._path_for(observation, content_id)
-        lock = self._lock_for(str(receipt_path))
-        with lock:
+        if self._reference is not None:
+            return self._reference.verify(path, declared_content_id, verifier, force=force)
+        located = self._call(
+            "receipt_locate",
+            path=native_formats.path_text(path),
+            content_id=declared_content_id,
+        )
+        with self._lock_for(located["path"]):
             if not force:
-                found = self._lookup_observation(observation, content_id)
+                found = self._call(
+                    "receipt_find",
+                    observation=located["observation"],
+                    content_id=located["content_id"],
+                )["receipt"]
                 if found is not None:
-                    return found
+                    return _receipt(found)
             details = verifier()
             if details is None:
                 details = {}
             if not isinstance(details, Mapping):
                 raise TypeError("verification details must be an object")
-            frozen_details = _freeze(details, "verification details")
-            assert isinstance(frozen_details, Mapping)
-            current = FileObservation.capture(path)
-            if current != observation:
-                raise RuntimeError("the file changed during verification")
-            receipt = VerificationReceipt(
-                observation=observation,
-                declared_content_id=content_id,
-                verified_at_ns=time.time_ns(),
-                details=frozen_details,
+            # The Python values the verifier returned, as JSON values.
+            frozen = _freeze(details, "verification details")
+            answer = self._call(
+                "receipt_finish",
+                path=native_formats.path_text(path),
+                observation=located["observation"],
+                content_id=located["content_id"],
+                details=json.loads(json.dumps(_thaw(frozen))),
             )
-            self._write(receipt_path, receipt)
-            return receipt
+            return _receipt(answer["receipt"])
 
-    def _write(self, path: Path, receipt: VerificationReceipt) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = (
-            json.dumps(receipt.to_mapping(), sort_keys=True, separators=(",", ":"))
-            + "\n"
-        ).encode("utf-8")
-        if len(encoded) > MAX_RECEIPT_BYTES:
-            raise ValueError("verification receipt is too large")
-        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            descriptor = os.open(
-                str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-            )
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(encoded)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            except BaseException:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-                raise
-            os.replace(str(temporary), str(path))
-            try:
-                directory = os.open(str(path.parent), getattr(os, "O_DIRECTORY", 0))
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            except OSError:
-                pass
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+    def verify_packed(self, path: Path, declared_content_id: str, reader, *, force: bool = False):
+        """``verify`` with ``reader.verify_all()`` as the verifier, in one
+        native call when the reader is native (``CaptureBundle.verify``)."""
+        state = getattr(reader, "_native_state", None)
+        if self._reference is not None or state is None:
+
+            def verify_packed() -> Dict[str, object]:
+                reader.verify_all()
+                return {"members": len(reader.names), "pixels": True}
+
+            return self.verify(path, declared_content_id, verify_packed, force=force)
+        answer = self._call(
+            "verify_packed_receipt",
+            path=native_formats.path_text(path),
+            content_id=declared_content_id,
+            state=state,
+            force=bool(force),
+        )
+        return _receipt(answer["receipt"])

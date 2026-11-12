@@ -8,11 +8,22 @@ from pathlib import Path
 import zipfile
 
 import numpy as np
+import pytest
 import tifffile
 
 from nkcolor.capture import CaptureBundle
+from nkcolor.native_core import python_reference_for_tests
 from nkcolor.packed_reader import PackedTiffReader
+from nkcolor.packed_reader_reference import PackedTiffReader as ReferenceReader
 from nkcolor.packed_tiff import PACKED_FORMAT, PACKED_MAGIC, PACKED_TIFF_TAG
+
+
+@pytest.fixture
+def python_reference():
+    """Run the Python reference: the test watches or replaces its internal
+    calls. The native code gives the same files (``test_packed_native_parity.py``)."""
+    with python_reference_for_tests():
+        yield
 
 
 FIRST_RELATIVE = "evidence/first.bin"
@@ -100,18 +111,55 @@ def test_verified_packed_load_does_not_materialize_evidence(tmp_path):
     assert _member_files(cache_root) == []
 
 
-def test_read_bytes_caches_only_the_requested_packed_member(tmp_path, monkeypatch):
+def test_native_read_bytes_and_path_cache_only_the_requested_member(tmp_path):
+    packed = tmp_path / "frame.tiff"
+    first, _second = _write_packed(packed)
+    cache_root = tmp_path / "cache"
+    bundle = CaptureBundle.load(packed, verify=False, cache_root=cache_root)
+    assert _member_files(cache_root) == []
+
+    assert bundle.read_bytes(FIRST_RELATIVE) == first
+    assert len(_member_files(cache_root)) == 1
+    materialized = bundle.path(FIRST_RELATIVE)
+    assert materialized.read_bytes() == first
+    assert _member_files(cache_root) == [materialized]
+
+
+def test_native_receipt_skips_repeat_work_and_file_change_invalidates_it(tmp_path):
+    packed = tmp_path / "frame.tiff"
+    _write_packed(packed)
+    cache_root = tmp_path / "cache"
+
+    CaptureBundle.load(packed, verify=True, cache_root=cache_root)
+    receipts = list(cache_root.rglob("*.json"))
+    assert len(receipts) == 1
+    stamp = json.loads(receipts[0].read_text())["verified_at_ns"]
+    CaptureBundle.load(packed, verify=True, cache_root=cache_root)
+    assert json.loads(receipts[0].read_text())["verified_at_ns"] == stamp
+    assert json.loads(receipts[0].read_text())["details"] == {"members": 3, "pixels": True}
+
+    replacement = tmp_path / "replacement.tiff"
+    _write_packed(replacement)
+    os.replace(replacement, packed)
+    CaptureBundle.load(packed, verify=True, cache_root=cache_root)
+
+    assert len(list(cache_root.rglob("*.json"))) == 2
+
+
+def test_read_bytes_caches_only_the_requested_packed_member(
+    tmp_path, monkeypatch, python_reference
+):
     packed = tmp_path / "frame.tiff"
     first, _second = _write_packed(packed)
     cache_root = tmp_path / "cache"
     reads = []
-    original_read = PackedTiffReader.read_member
+    original_read = ReferenceReader.read_member
 
     def observed_read(self, name, *args, **kwargs):
         reads.append(name)
         return original_read(self, name, *args, **kwargs)
 
-    monkeypatch.setattr(PackedTiffReader, "read_member", observed_read)
+    monkeypatch.setattr(ReferenceReader, "read_member", observed_read)
     bundle = CaptureBundle.load(packed, verify=False, cache_root=cache_root)
     assert reads == []
 
@@ -120,18 +168,20 @@ def test_read_bytes_caches_only_the_requested_packed_member(tmp_path, monkeypatc
     assert len(_member_files(cache_root)) == 1
 
 
-def test_path_materializes_only_the_requested_packed_member(tmp_path, monkeypatch):
+def test_path_materializes_only_the_requested_packed_member(
+    tmp_path, monkeypatch, python_reference
+):
     packed = tmp_path / "frame.tiff"
     first, _second = _write_packed(packed)
     cache_root = tmp_path / "cache"
     reads = []
-    original_read = PackedTiffReader.read_member
+    original_read = ReferenceReader.read_member
 
     def observed_read(self, name, *args, **kwargs):
         reads.append(name)
         return original_read(self, name, *args, **kwargs)
 
-    monkeypatch.setattr(PackedTiffReader, "read_member", observed_read)
+    monkeypatch.setattr(ReferenceReader, "read_member", observed_read)
     bundle = CaptureBundle.load(packed, verify=False, cache_root=cache_root)
 
     materialized = bundle.path(FIRST_RELATIVE)
@@ -166,19 +216,19 @@ def test_repeated_loads_reuse_a_persistent_materialized_member(
 
 
 def test_verification_receipt_skips_repeat_work_and_file_change_invalidates_it(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, python_reference
 ):
     packed = tmp_path / "frame.tiff"
     _write_packed(packed)
     cache_root = tmp_path / "cache"
     calls = []
-    original_verify = PackedTiffReader.verify_all
+    original_verify = ReferenceReader.verify_all
 
     def observed_verify(self, *args, **kwargs):
         calls.append(self.identity)
         return original_verify(self, *args, **kwargs)
 
-    monkeypatch.setattr(PackedTiffReader, "verify_all", observed_verify)
+    monkeypatch.setattr(ReferenceReader, "verify_all", observed_verify)
 
     CaptureBundle.load(packed, verify=True, cache_root=cache_root)
     CaptureBundle.load(packed, verify=True, cache_root=cache_root)

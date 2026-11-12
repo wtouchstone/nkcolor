@@ -6,6 +6,7 @@ mod banding;
 mod builder;
 mod edit;
 mod emulation;
+mod formats;
 mod fringe;
 mod gpu;
 mod npy;
