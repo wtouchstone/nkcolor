@@ -44,15 +44,17 @@ from ..native_core import get_native_core
 from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
 
 
-#: Density-above-base stretch for ECN-2 film, red, green, blue. Measured on
-#: the first 500T roll (``diagnostics/roll-slope-test``); it also holds on the
-#: second 500T roll (``diagnostics/500t-mechanism/FINDINGS.md``, section 9).
-#: The user chose one constant of the film process (2026-11-05). Since
-#: 2026-11-12 a roll's analysis measures its own factors
-#: (``measured_factors``); this constant stays for a roll with none. Measured
-#: blue on other rolls: 500T 1.35-1.45, 250D 1.12-1.22
-#: (``diagnostics/500t-measured-slopes``, ``diagnostics/250d-london-slopes``).
-ECN2_SLOPE_FACTORS = (1.006, 1.0, 1.544)
+#: Density-above-base stretch for ECN-2 film, red, green, blue, for a roll
+#: with no analysis of its own. A roll's analysis measures its own factors
+#: (``measured_factors``) and they take the place of this constant. Measured
+#: on the Vision3 250D CT test roll, ECN-2 3 min, with the roll analysis rule
+#: (``diagnostics/250d-xray-frames/FINDINGS.md``, section 4). User,
+#: 2026-11-13: "use the one that fits my current roll. have a dynamic one
+#: that can supercede it" and "i have better confidence on the ct dev roll
+#: than the xa roll. use CT". Until then it was (1.006, 1.0, 1.544), from
+#: the first 500T roll (``diagnostics/roll-slope-test``). Measured blue on
+#: other rolls: 500T 1.35-1.45, 250D 1.12-1.22.
+ECN2_SLOPE_FACTORS = (1.017, 1.0, 1.154)
 #: The green range of the roll's grey scale that the slope measurement fits,
 #: density above the roll film base (``diagnostics/250d-london-slopes``).
 SLOPE_FIT_GREEN = (0.15, 1.2)
