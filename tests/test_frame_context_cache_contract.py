@@ -233,6 +233,33 @@ def test_parallel_context_requests_build_one_immutable_value():
     assert cache.get("parallel") is contexts[0]
 
 
+def test_different_keys_build_in_parallel():
+    """A slow build of one frame does not hold up another frame (2026-11-12)."""
+    _asset_cache, context_type, cache_type = _contracts()
+    first = _fixture_components("fixtures-nikon-builder-20260902.bin", SMALL_SCANNER_PIPELINE, "first")
+    second = _fixture_components("fixtures-nikon-builder-20260902.bin", SMALL_SCANNER_PIPELINE, "second")
+    cache = cache_type(max_bytes=context_type(**first).nbytes * 4)
+    second_started = threading.Event()
+
+    def build_first():
+        # Waits until the second build runs: with one shared build lock the
+        # second build cannot start and this times out.
+        assert second_started.wait(5.0)
+        return context_type(**first)
+
+    def build_second():
+        second_started.set()
+        return context_type(**second)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(cache.get_or_create, "first", build_first)
+        time.sleep(0.05)
+        fast = pool.submit(cache.get_or_create, "second", build_second)
+        assert fast.result(timeout=5.0).key == "second"
+        assert slow.result(timeout=5.0).key == "first"
+    assert cache._building == {}
+
+
 def test_asset_cache_loads_each_scanner_profile_once_under_parallel_access():
     asset_cache_type, _context_type, _context_cache = _contracts()
     reference_cache = asset_cache_type()

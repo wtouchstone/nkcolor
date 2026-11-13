@@ -293,6 +293,10 @@ class NikonFrameContextCache:
         self.total_bytes = 0
         self._values = OrderedDict()
         self._lock = threading.Lock()
+        # One lock per key that is being built. The factory runs outside the
+        # cache lock, so frames build in parallel (2026-11-12: six prepare
+        # workers waited on each other's packed TIFF reads).
+        self._building: dict = {}
 
     def __len__(self) -> int:
         with self._lock:
@@ -315,15 +319,30 @@ class NikonFrameContextCache:
             if value is not None:
                 self._values.move_to_end(key)
                 return value
-            value = factory()
-            if value.key != key:
-                raise ValueError("the frame context key does not match the cache key")
-            self._values[key] = value
-            self.total_bytes += value.nbytes
-            while self.total_bytes > self.max_bytes and self._values:
-                _old_key, old = self._values.popitem(last=False)
-                self.total_bytes -= old.nbytes
-            return value
+            building = self._building.setdefault(key, [threading.Lock(), 0])
+            building[1] += 1
+        try:
+            with building[0]:
+                with self._lock:
+                    value = self._values.get(key)
+                    if value is not None:
+                        self._values.move_to_end(key)
+                        return value
+                value = factory()
+                if value.key != key:
+                    raise ValueError("the frame context key does not match the cache key")
+                with self._lock:
+                    self._values[key] = value
+                    self.total_bytes += value.nbytes
+                    while self.total_bytes > self.max_bytes and self._values:
+                        _old_key, old = self._values.popitem(last=False)
+                        self.total_bytes -= old.nbytes
+                return value
+        finally:
+            with self._lock:
+                building[1] -= 1
+                if building[1] == 0 and self._building.get(key) is building:
+                    del self._building[key]
 
     def remove(self, key: Hashable) -> None:
         with self._lock:

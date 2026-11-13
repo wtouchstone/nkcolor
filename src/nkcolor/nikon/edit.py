@@ -18,6 +18,7 @@ from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import tifffile
 
+from nkcolor.lazy_sources import LazySources
 from nkcolor.density_bounds import crop_normalized, shared_relative_density_bounds
 from nkcolor.image import (
     Curve,
@@ -375,24 +376,39 @@ class NikonEditSession:
                 raise ValueError("source and preview_sources cannot both be set")
             # Preview sources are an earlier session's `sources`, so they are
             # already at Nikon Scan's exposures. `source` is the stored scan.
-            self.sources = {}
-            for quality in ("draft", "display", "editor"):
-                prepared = np.asarray(preview_sources[quality])[..., :3]
+            def checked_rgb(quality, value):
+                prepared = np.asarray(value)[..., :3]
                 if prepared.dtype != np.uint16 or prepared.ndim != 3 or prepared.shape[2] != 3:
                     raise TypeError(f"the {quality} source must be an H by W by 3 uint16 image")
-                self.sources[quality] = prepared
-            if preview_infrared_sources:
+                return prepared
+
+            def checked_infrared(quality, value):
+                prepared_ir = np.asarray(value)
+                if (
+                    prepared_ir.dtype != np.uint16
+                    or prepared_ir.ndim != 2
+                    or prepared_ir.shape != self.sources[quality].shape[:2]
+                ):
+                    raise TypeError(
+                        f"the {quality} infrared source must match the RGB source"
+                    )
+                return prepared_ir
+
+            if isinstance(preview_sources, LazySources):
+                # Saved previews are read when a step first uses them
+                self.sources = preview_sources.with_check(checked_rgb)
+            else:
+                self.sources = {
+                    quality: checked_rgb(quality, preview_sources[quality])
+                    for quality in ("draft", "display", "editor")
+                }
+            if isinstance(preview_infrared_sources, LazySources):
+                self.infrared_sources = preview_infrared_sources.with_check(checked_infrared)
+            elif preview_infrared_sources:
                 for quality in ("draft", "display", "editor"):
-                    prepared_ir = np.asarray(preview_infrared_sources[quality])
-                    if (
-                        prepared_ir.dtype != np.uint16
-                        or prepared_ir.ndim != 2
-                        or prepared_ir.shape != self.sources[quality].shape[:2]
-                    ):
-                        raise TypeError(
-                            f"the {quality} infrared source must match the RGB source"
-                        )
-                    self.infrared_sources[quality] = prepared_ir
+                    self.infrared_sources[quality] = checked_infrared(
+                        quality, preview_infrared_sources[quality]
+                    )
             self.full_source_shape = raw_shape or tuple(self.sources["editor"].shape)
         else:
             targets = {
