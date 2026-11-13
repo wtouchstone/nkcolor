@@ -52,6 +52,7 @@ _ANALYSIS_FUNCTIONS = (
     "nkcolor_roll_neutral_weights",
     "nkcolor_roll_grey_scale",
     "nkcolor_roll_slope_factors",
+    "nkcolor_code_counts_rgb16",
 )
 _PRECALIBRATION_FUNCTIONS = (
     "nkcolor_scale_exposures_rgb16",
@@ -129,6 +130,7 @@ for _name, _description in (
     ("roll_light", "Finds the tungsten-lit frames of a roll."),
     ("roll_grey", "Finds the grey scale of a roll."),
     ("roll_slopes", "Measures a roll's ECN-2 slope factors from its grey scale."),
+    ("histogram", "Counts the scan codes of the editor's density histogram."),
     ("cms", "Runs Nikon's colour management."),
 ):
     register_step(_name, _description)
@@ -138,6 +140,7 @@ del _name, _description
 NATIVE_ROOT = Path(__file__).resolve().parent / "_native"
 _U8_POINTER = ctypes.POINTER(ctypes.c_uint8)
 _U16_POINTER = ctypes.POINTER(ctypes.c_uint16)
+_U64_POINTER = ctypes.POINTER(ctypes.c_uint64)
 _I32_POINTER = ctypes.POINTER(ctypes.c_int32)
 _USIZE_POINTER = ctypes.POINTER(ctypes.c_size_t)
 _F64_POINTER = ctypes.POINTER(ctypes.c_double)
@@ -475,6 +478,7 @@ class NativeCore:
                 _USIZE_POINTER, _USIZE_POINTER),
             "nkcolor_roll_slope_factors": (
                 _F64_POINTER, size, _F64_POINTER, _F64_POINTER, size, _F64_POINTER),
+            "nkcolor_code_counts_rgb16": (_U16_POINTER, size, size, size, size, _U64_POINTER),
         }
         for name, argtypes in signatures.items():
             function = getattr(self.library, name)
@@ -690,6 +694,19 @@ class NativeCore:
         if status:
             raise RuntimeError(f"native slope factors failed with status {status}")
         return tuple(float(v) for v in factors)
+
+    def code_counts(self, image: np.ndarray) -> np.ndarray:
+        """How many pixels hold each 16-bit code: a 3 by 65536 uint64 array,
+        one row per channel."""
+        view, row_stride, pixel_stride = self._scan_view(image)
+        counts = np.zeros((3, 65536), dtype=np.uint64)
+        status = self.library.nkcolor_code_counts_rgb16(
+            self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
+            counts.ctypes.data_as(_U64_POINTER),
+        )
+        if status:
+            raise RuntimeError(f"native code counts failed with status {status}")
+        return counts
 
     def scale_exposures(self, rgb: np.ndarray, factors) -> np.ndarray:
         """``capture.to_nikon_exposures`` for an H by W by 3 (or a 3-channel

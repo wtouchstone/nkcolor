@@ -424,3 +424,43 @@ pub unsafe extern "C" fn nkcolor_meter_percentiles_f32(
     }
     0
 }
+
+/// How many pixels hold each 16-bit code, per channel, for the editor
+/// histogram (`NikonEditSession.histograms`, 2026-11-12). `counts` holds
+/// 3 * 65536 values: red codes 0-65535, then green, then blue. The density
+/// of a pixel depends only on its code, so the caller bins 65536 densities
+/// with these counts as weights and gets the counts of a histogram of every
+/// pixel.
+///
+/// # Safety
+///
+/// `pixels` addresses `height` rows of `row_stride` samples, each pixel
+/// `pixel_stride` samples apart with 3 channels; `counts` addresses 3 * 65536
+/// values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_code_counts_rgb16(
+    pixels: *const u16,
+    height: usize,
+    width: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    counts: *mut u64,
+) -> i32 {
+    if pixels.is_null() || counts.is_null() {
+        return INVALID_POINTER;
+    }
+    if pixel_stride < 3 || (height > 0 && row_stride < width * pixel_stride) {
+        return INVALID_ARGUMENT;
+    }
+    let counts = unsafe { slice::from_raw_parts_mut(counts, 3 * 65536) };
+    counts.fill(0);
+    for row in 0..height {
+        let line = unsafe { slice::from_raw_parts(pixels.add(row * row_stride), width * pixel_stride) };
+        for pixel in line.chunks_exact(pixel_stride) {
+            counts[pixel[0] as usize] += 1;
+            counts[65536 + pixel[1] as usize] += 1;
+            counts[2 * 65536 + pixel[2] as usize] += 1;
+        }
+    }
+    0
+}

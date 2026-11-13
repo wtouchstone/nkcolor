@@ -1430,9 +1430,27 @@ class NikonEditSession:
         if crop_bounds is not None:
             source = crop_normalized(source, crop_bounds)
         source = self._density_source(source, tables)
+        payload: Dict[str, object] = {"bounds": bounds.tolist()}
+        native = get_native_core("histogram")
+        if native is not None:
+            # A pixel's density depends only on its code: the native core
+            # counts the codes, and the same NumPy steps as below bin the
+            # 65536 code densities with those counts as weights (2026-11-12).
+            # Same counts, without a float copy and a log of every pixel.
+            counts = native.code_counts(source)
+            codes = np.repeat(np.arange(65536, dtype=np.uint16).reshape(-1, 1), 3, axis=1)
+            density = -np.log10(np.clip(codes.astype(np.float32) / FS16, 1.0 / self.native_max, 1.0))
+            density -= reference.reshape(1, 3)
+            for channel, name in enumerate(CHANNELS):
+                low, high = bounds[channel]
+                visible, _ = np.histogram(
+                    density[:, channel], bins=bins, range=(float(low), float(high)),
+                    weights=counts[channel].astype(np.float64),
+                )
+                payload[name] = (visible / visible.max() if visible.max() else visible).tolist()
+            return payload
         density = -np.log10(np.clip(source.astype(np.float32) / FS16, 1.0 / self.native_max, 1.0))
         density -= reference.reshape(1, 1, 3)
-        payload: Dict[str, object] = {"bounds": bounds.tolist()}
         for channel, name in enumerate(CHANNELS):
             low, high = bounds[channel]
             counts, _ = np.histogram(density[..., channel], bins=bins, range=(float(low), float(high)))
