@@ -1,61 +1,32 @@
 # nkcolor
 
-`nkcolor` contains two separate color-negative inversion paths.
+How Nikon Scan turns a colour negative into a picture.
 
-## 1. Pixels-only emulation
+1. The scanner shines light through the film. It measures how much light gets
+   through, for red, green and blue separately.
+2. Nikon takes a quick, small scan of the frame first.
+3. Nikon finds the thinnest and the densest parts of the frame, in each
+   colour.
+4. Nikon sets how much light each colour gets in the real scan.
+5. Nikon converts the light reading into density: how dark the film is.
+6. Nikon converts density into exposure: how much light hit the film in the
+   camera. It uses one fixed film curve for this.
+7. The thinnest part of the frame becomes black. The densest part becomes
+   white.
+8. Nikon lines up the three colours so that grey comes out grey.
+9. Nikon sets the contrast.
+10. Nikon turns exposure into brightness. Thin film becomes dark. Dense film
+    becomes bright.
+11. Nikon applies a fixed tone curve. It is the same for every frame.
+12. Nikon works out steps 5 to 11 once, from the quick scan. Then it applies
+    them to the real scan.
+13. Each colour goes through these steps on its own. The colours do not mix.
 
-This path accepts one nkcolor packed TIFF. It uses the earlier fitted Nikon Scan
-approximation. It does not use Nikon color management or scanner metadata.
+Optional steps:
 
-```sh
-nkcolor emulate negative.tiff -o positive.tiff
-```
-
-## 2. Full Nikon reconstruction
-
-This path uses the recovered Nikon meter, builder, inversion, and optional
-Nikon sRGB stages. It reads the capture data from one packed TIFF.
-
-Render an existing capture:
-
-```sh
-nkcolor nikon render frame-0001.tiff -o positive.tiff
-nkcolor nikon render frame-0001.tiff -o positive-srgb.tiff --cms nikon-srgb
-```
-
-Acquire packed TIFF files with the `nkscan` command:
-
-```sh
-nkcolor nikon acquire scans/session-001 --nkscan ../nkscan/target/release/nkscan
-```
-
-Validate a packed TIFF and every stored hash:
-
-```sh
-nkcolor validate scans/session-001/frame-0001.tiff
-```
-
-## Repository layout
-
-```text
-src/nkcolor/nikon/       Exact Nikon reconstruction
-src/nkcolor/emulation/   Earlier fitted pixels-only approach
-src/nkcolor/assets/      Fixed tables and fitted calibration data
-docs/                    Architecture and capture format
-../images/               Test scans, outside this repository (see images/README.md there)
-tests/                   Independent checks for both paths
-```
-
-The scanner driver lives in the separate sibling repository `../nkscan`.
-Install that repository or provide its compiled command with `--nkscan`.
-See `docs/nkscan-dependency.md` for the fork setup.
-
-The packaged Nikon tables come from Nikon Scan 4. Review
-`src/nkcolor/assets/README.md` before public distribution.
-
-## Development
-
-```sh
-python -m pip install -e '.[dev]'
-python -m pytest -q
-```
+- During the scan, Digital ICE removes dust and scratches. It uses an
+  infrared scan.
+- After the steps above, Digital GEM reduces grain, Digital ROC restores faded
+  colour, and Digital DEE brings out shadows and highlights.
+- Last, Nikon colour management mixes the colours to correct the scanner's
+  colour. It converts the picture to a standard colour space such as sRGB.
