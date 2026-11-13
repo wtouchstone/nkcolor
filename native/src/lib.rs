@@ -2,8 +2,10 @@ use std::slice;
 use std::sync::OnceLock;
 
 mod analysis;
+mod autocrop;
 mod banding;
 mod builder;
+mod chart;
 mod codecs;
 mod dee;
 mod edit;
@@ -15,6 +17,7 @@ mod lch;
 mod npy;
 mod parallel;
 mod pixels;
+mod prepare;
 mod precalibration;
 mod roll;
 mod rolloff;

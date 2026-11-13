@@ -24,6 +24,8 @@ from typing import Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .. import native_prepare
+from ..native_core import get_native_core
 from .grey_line import GreyPath
 from .process_correction import ProcessCorrection
 
@@ -62,6 +64,31 @@ class FilmBaseReading:
         if self.structural_failure:
             return np.zeros(3, dtype=bool)
         return np.asarray(self.clipped, dtype=np.float64) < COUNT_CLIPPED_LIMIT
+
+
+def find_film_base_codes(source16: np.ndarray) -> FilmBaseReading:
+    """``find_film_base`` of an uncropped 16-bit scan read as ``code / 65535``.
+
+    The native library runs it (port step 5, 2026-11-13: step
+    ``film_base``); ``find_film_base`` is its Python reference. The scan may
+    be a strided view of a mapped file: the library reads it in place.
+    """
+    native = get_native_core(native_prepare.FILM_BASE)
+    if native is None:
+        return find_film_base(np.asarray(source16, dtype=np.float64)[..., :3] / FS16)
+    value, clipped, on_wall, spread, state = native_prepare.film_base(native, source16, float(FS16))
+    if state == native_prepare.FILM_BASE_TOO_SMALL:
+        return FilmBaseReading(value, False, "scan too small to block", True, np.ones(3))
+    reason = ""
+    structural = False
+    if state == native_prepare.FILM_BASE_ON_RAIL:
+        reason = "clipped: base is on the sensor rail, so this is a lower bound"
+    elif state == native_prepare.FILM_BASE_WALL:
+        reason = f"clipped: {on_wall * 100:.0f}% of the base region is on the sensor rail"
+    elif state == native_prepare.FILM_BASE_SPREAD:
+        reason = f"population not uniform (spread {spread:.2f})"
+        structural = True
+    return FilmBaseReading(value, not reason, reason or "ok", structural, clipped)
 
 
 def find_film_base(linear: np.ndarray) -> FilmBaseReading:
@@ -251,6 +278,7 @@ __all__ = [
     "RollConversion",
     "compose_tables",
     "find_film_base",
+    "find_film_base_codes",
     "measure_roll",
     "normalized_density",
     "picture",

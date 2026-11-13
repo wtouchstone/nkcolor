@@ -371,6 +371,12 @@ class NativeCore:
 
         self._require(native_codecs.FUNCTIONS)
         native_codecs.bind(self.library)
+        # Capture preparation and roll analysis steps (2026-11-13). Their
+        # Python references stay next to their callers, for the tests.
+        from . import native_prepare
+
+        self._require(native_prepare.FUNCTIONS)
+        native_prepare.bind(self.library)
 
     def lch(self, image: np.ndarray, **settings) -> np.ndarray:
         """The LCH and HSL output edits (``native_pixels.lch``). The output
@@ -1318,3 +1324,4 @@ def native_status() -> Dict[str, object]:
 # before the library loads (port step 3, 2026-11-11).
 from . import native_pixels as _native_pixels  # noqa: E402,F401
 from . import native_codecs as _native_codecs  # noqa: E402,F401
+from . import native_prepare as _native_prepare  # noqa: E402,F401

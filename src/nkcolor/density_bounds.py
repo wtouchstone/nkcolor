@@ -1,10 +1,19 @@
-"""Measured density limits for shared editing controls."""
+"""Measured density limits for shared editing controls.
+
+The native library measures them (port step 5, 2026-11-13: step
+``density_bounds``). The ``_python`` functions are the references for the
+tests; ``NKCOLOR_TEST_PYTHON_REFERENCE`` or ``python_reference_for_tests``
+selects them.
+"""
 
 from __future__ import annotations
 
 from typing import Optional
 
 import numpy as np
+
+from .native_core import get_native_core
+from . import native_prepare
 
 
 DENSITY_BOUNDS_METHOD = "base-relative-shared-density-percentiles-0.1-99.9-v3"
@@ -26,13 +35,7 @@ def crop_normalized(source: np.ndarray, bounds) -> np.ndarray:
     return pixels[y0:y1, x0:x1]
 
 
-def measured_density_bounds(
-    source: np.ndarray,
-    *,
-    source_max: Optional[float] = None,
-    exposures=None,
-) -> np.ndarray:
-    """Return per-channel density limits while rejecting sparse pixel defects."""
+def _checked_pixels(source: np.ndarray, source_max: Optional[float]):
     pixels = np.asarray(source)[..., :3]
     if pixels.ndim != 3 or pixels.shape[2] != 3:
         raise ValueError("the source must be an H by W by 3 image")
@@ -42,7 +45,24 @@ def measured_density_bounds(
         source_max = float(np.iinfo(pixels.dtype).max)
     if not np.isfinite(source_max) or source_max <= 0:
         raise ValueError("source_max must be positive and finite")
+    return pixels, float(source_max)
 
+
+def measured_density_bounds(
+    source: np.ndarray,
+    *,
+    source_max: Optional[float] = None,
+    exposures=None,
+) -> np.ndarray:
+    """Return per-channel density limits while rejecting sparse pixel defects."""
+    pixels, source_max = _checked_pixels(source, source_max)
+    native = get_native_core(native_prepare.DENSITY_BOUNDS)
+    if native is None:
+        return _measured_density_bounds_python(pixels, source_max, exposures)
+    return native_prepare.density_bounds(native, pixels, source_max, exposures=exposures)
+
+
+def _measured_density_bounds_python(pixels: np.ndarray, source_max: float, exposures) -> np.ndarray:
     low_code, high_code = np.percentile(
         pixels.reshape(-1, 3),
         (DENSITY_LOW_PERCENTILE, DENSITY_HIGH_PERCENTILE),
@@ -68,7 +88,23 @@ def shared_relative_density_bounds(
     reference=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return one base-relative density axis and its per-channel reference."""
-    absolute = measured_density_bounds(source, source_max=source_max)
+    pixels, source_max = _checked_pixels(source, source_max)
+    if reference is not None:
+        checked = np.asarray(reference, dtype=np.float64).reshape(3)
+        if not np.isfinite(checked).all():
+            raise ValueError("the density reference must be finite")
+    native = get_native_core(native_prepare.DENSITY_BOUNDS)
+    if native is None:
+        return _shared_relative_density_bounds_python(pixels, source_max, reference)
+    return native_prepare.density_bounds(
+        native, pixels, source_max, shared=True, reference=reference
+    )
+
+
+def _shared_relative_density_bounds_python(
+    pixels: np.ndarray, source_max: float, reference
+) -> tuple[np.ndarray, np.ndarray]:
+    absolute = _measured_density_bounds_python(pixels, source_max, None)
     if reference is None:
         reference_values = absolute[:, 0].astype(np.float64)
     else:

@@ -48,6 +48,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import native_prepare
 from .native_core import get_native_core
 from .nikon import builder, roll_negative
 
@@ -101,7 +102,22 @@ def nikon_neutral_mask(
     frame is rejected (``builder._balanced_mask``). Nikon gates each channel
     on its own (``per_channel`` returns those three masks); a grey here
     passes the gate in all three channels.
+
+    The native library runs it (port step 5, 2026-11-13: step
+    ``roll_pixels``); ``_nikon_neutral_mask_python`` is the reference.
     """
+    native = get_native_core(native_prepare.ROLL_PIXELS)
+    if native is None:
+        return _nikon_neutral_mask_python(codes16, exposure, variant, densities, per_channel)
+    masks = native_prepare.neutral_mask(
+        native, np.asarray(codes16).reshape(-1, 3), exposure, densities,
+        float(variant.ratio_low), float(variant.ratio_high), float(builder.REJECT_LIMIT),
+        bool(variant.require_both_ratios),
+    )
+    return masks if per_channel else np.all(masks, axis=1)
+
+
+def _nikon_neutral_mask_python(codes16, exposure, variant, densities, per_channel) -> np.ndarray:
     rows = np.asarray(codes16).reshape(-1, 3)
     values = rows.astype(np.float64) * np.asarray(exposure, dtype=np.float64).reshape(3)
     density = np.asarray(densities, dtype=np.float64).reshape(3)
@@ -125,6 +141,54 @@ def nikon_neutral_mask(
         for first, second in ((0, 1), (0, 2), (1, 2))
     ])
     return masks if per_channel else np.all(masks, axis=1)
+
+
+def readable_rows(rows: np.ndarray) -> np.ndarray:
+    """Which 16-bit pixel rows are neither clipped, film base, nor too dense.
+
+    The native library runs it (step ``roll_pixels``).
+    """
+    native = get_native_core(native_prepare.ROLL_PIXELS)
+    if native is None:
+        return _readable_rows_python(rows)
+    keep, _density = native_prepare.roll_densities(native, np.asarray(rows).reshape(-1, 3))
+    return keep
+
+
+def _readable_rows_python(rows: np.ndarray) -> np.ndarray:
+    rows = np.asarray(rows)
+    return np.all((rows > LOW_CODE) & (rows < HIGH_CODE), axis=1)
+
+
+def readable_densities(
+    rows: np.ndarray, subtract, exposures=None
+) -> Tuple[np.ndarray, np.ndarray]:
+    """The readable 16-bit rows (``readable_rows``) and their densities.
+
+    The density of a readable row is ``-log10(code / FS16) - subtract``, or
+    ``(-log10(code / FS16) + log10(exposures)) - subtract`` with
+    ``exposures``: the exposure-normalized density of the roll analysis.
+    The native library runs it (step ``roll_pixels``).
+    """
+    native = get_native_core(native_prepare.ROLL_PIXELS)
+    if native is None:
+        return _readable_densities_python(rows, subtract, exposures)
+    return native_prepare.roll_densities(
+        native, np.asarray(rows).reshape(-1, 3), subtract=subtract, exposures=exposures
+    )
+
+
+def _readable_densities_python(rows, subtract, exposures=None):
+    rows = np.asarray(rows, dtype=np.uint16).reshape(-1, 3)
+    keep = _readable_rows_python(rows)
+    subtract = np.asarray(subtract, dtype=np.float64).reshape(3)
+    if exposures is None:
+        density = -np.log10(rows[keep] / FS16) - subtract
+    else:
+        exposures = np.asarray(exposures, dtype=np.float64).reshape(3)
+        density = -np.log10(rows[keep].astype(np.float64) / FS16) + np.log10(exposures)
+        density = density - subtract
+    return keep, density
 
 
 def nikon_gate_exposure(captured, meter, startup, profile) -> np.ndarray:
@@ -506,5 +570,6 @@ def neutralizing_curves(
 __all__ = [
     "CURVE_POINTS", "GreyScale", "grey_scale", "neutral_weights", "neutral_weights_codes",
     "nikon_gate_exposure", "nikon_neutral_mask",
-    "neutralizing_curves", "picture_density", "picture_rows",
+    "neutralizing_curves", "picture_density", "picture_rows", "readable_densities",
+    "readable_rows",
 ]

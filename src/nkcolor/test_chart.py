@@ -32,13 +32,30 @@ so the chart's edges stay visible. ``view_size`` gives the chart view's
 pixel size, with the chart's own proportions.
 
 Inputs are pixels and the user's marks only.
+
+The native library draws the chart view and finds and measures the patches
+(port step 5, 2026-11-13: step ``test_chart``). The corner map, its inverse
+and the view size stay here. The ``_python`` functions are the reference for
+the tests. Two pieces of the reference are written out by name so that NumPy
+1.24 and NumPy 2.2 agree with the shipped NumPy 2.2 result: the vector
+lengths and dot products (``_length``, ``_dot``, ``_rows_dot``: NumPy 2.2 on
+macOS adds the products in order without fused steps; NumPy 1.24 with
+OpenBLAS fused them), and the last view pixel of the chart view map
+(``_map_view``: every BLAS library computes each coordinate as one fused
+multiply-add of the first two terms, then adds the third; Apple's library
+sometimes leaves the last pixel of an odd count unfused).
 """
 
 from __future__ import annotations
 
+from fractions import Fraction
+import math
 from typing import Sequence, Tuple
 
 import numpy as np
+
+from . import native_prepare
+from .native_core import get_native_core
 
 
 #: "color" is a found patch that is not grey; red, green and blue are kinds
@@ -111,18 +128,65 @@ def view_size(corners: Sequence[Sequence[float]], width: int, height: int) -> Tu
     return max(1, int(round(across * scale))), max(1, int(round(down * scale)))
 
 
+def _length(vector) -> float:
+    """The length of a 2- or 3-vector, its squares added in order."""
+    v = np.asarray(vector, dtype=np.float64).reshape(-1)
+    total = v[0] * v[0] + v[1] * v[1]
+    if v.size == 3:
+        total = total + v[2] * v[2]
+    return float(np.sqrt(total))
+
+
+def _dot(a, b) -> float:
+    """The dot product of two 3-vectors, added in order."""
+    return float((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2])
+
+
+def _rows_dot(rows: np.ndarray, vector) -> np.ndarray:
+    """Each row of an N by 3 array dotted with a 3-vector, added in order."""
+    rows = np.asarray(rows, dtype=np.float64)
+    return (rows[:, 0] * vector[0] + rows[:, 1] * vector[1]) + rows[:, 2] * vector[2]
+
+
+def _fma(a: float, b: float, c: float) -> float:
+    """``a * b + c`` with one rounding."""
+    return float(Fraction(float(a)) * Fraction(float(b)) + Fraction(float(c)))
+
+
+def _map_view(matrix: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """``_apply`` for the chart view: each coordinate is
+    ``fma(y, m1, x * m0) + m2`` before the division."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    matrix = np.asarray(matrix, dtype=np.float64)
+    mapped = np.column_stack((points, np.ones(len(points)))) @ matrix.T
+    if len(points):
+        x, y = float(points[-1, 0]), float(points[-1, 1])
+        for row in range(3):
+            mapped[-1, row] = _fma(y, matrix[row, 1], x * matrix[row, 0]) + matrix[row, 2]
+    return mapped[:, :2] / mapped[:, 2:3]
+
+
 def warp_view(image: np.ndarray, transform: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
     """Draw ``image`` through the map into a chart view of ``size`` pixels.
 
-    Bilinear; places outside the image are black.
+    Bilinear; places outside the image are black. The native library draws
+    it (step ``test_chart``) for 8-bit and 16-bit pictures.
     """
+    native = get_native_core(native_prepare.TEST_CHART)
+    if native is None:
+        return _warp_view_python(image, transform, size)
+    inverse = np.linalg.inv(np.asarray(transform, dtype=np.float64))
+    return native_prepare.chart_warp(native, image, inverse, size)
+
+
+def _warp_view_python(image: np.ndarray, transform: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
     image = np.asarray(image)
     height, width = image.shape[:2]
     out_width, out_height = (int(v) for v in size)
     inverse = np.linalg.inv(np.asarray(transform, dtype=np.float64))
     ys, xs = np.mgrid[0:out_height, 0:out_width]
     view = np.column_stack(((xs.ravel() + 0.5) / out_width, (ys.ravel() + 0.5) / out_height))
-    source = _apply(inverse, view) * [width, height] - 0.5
+    source = _map_view(inverse, view) * [width, height] - 0.5
     x, y = source[:, 0], source[:, 1]
     inside = (x > -1) & (x < width) & (y > -1) & (y < height)
     x0 = np.clip(np.floor(x).astype(np.int64), 0, width - 1)
@@ -229,17 +293,23 @@ GREY_BEND = 25.0
 GREY_STEP = 0.45
 
 
+def _view_shape(source16, corners, size) -> Tuple[int, int]:
+    """The chart view size, before the 2 by 2 average, for ``_chart_view_codes``."""
+    height, width = np.asarray(source16).shape[:2]
+    across, down = view_size(corners, width, height)
+    scale = size / max(across, down)
+    out_width = max(2, 2 * int(round(across * scale)))
+    out_height = max(2, 2 * int(round(down * scale)))
+    return out_width, out_height
+
+
 def _chart_view_codes(source16, transform, corners, size):
     """The scan inside the corners as a chart view in the chart's proportions,
     read at twice ``size`` and averaged 2 by 2 to calm the grain. Returns the
     codes and positions (view fractions) of the pixels inside the corners."""
     image = np.asarray(source16)[..., :3]
-    height, width = image.shape[:2]
-    across, down = view_size(corners, width, height)
-    scale = size / max(across, down)
-    out_width = max(2, 2 * int(round(across * scale)))
-    out_height = max(2, 2 * int(round(down * scale)))
-    view = warp_view(image, transform, (out_width, out_height)).astype(np.float64)
+    out_width, out_height = _view_shape(image, corners, size)
+    view = _warp_view_python(image, transform, (out_width, out_height)).astype(np.float64)
     view = view.reshape(out_height // 2, 2, out_width // 2, 2, 3).mean(axis=(1, 3))
     ys, xs = np.mgrid[0:view.shape[0], 0:view.shape[1]]
     fx, fy = (xs + 0.5) / view.shape[1], (ys + 0.5) / view.shape[0]
@@ -270,11 +340,11 @@ def _grey_chain(points):
         for j in range(len(points)):
             if points[j][1] - points[i][1] < 0.15:
                 continue
-            direction = (points[j] - points[i]) / np.linalg.norm(points[j] - points[i])
-            if np.degrees(np.arccos(np.clip(direction @ equal, -1.0, 1.0))) > GREY_ANGLE:
+            direction = (points[j] - points[i]) / _length(points[j] - points[i])
+            if np.degrees(np.arccos(np.clip(_dot(direction, equal), -1.0, 1.0))) > GREY_ANGLE:
                 continue
             offset = points - points[i]
-            distance = np.linalg.norm(offset - np.outer(offset @ direction, direction), axis=1)
+            distance = np.linalg.norm(offset - np.outer(_rows_dot(offset, direction), direction), axis=1)
             line = sorted(np.flatnonzero(distance < GREY_TOLERANCE), key=lambda k: points[k][1])
             if len(line) > len(best) or (
                 len(line) == len(best) and np.ptp(points[line, 1]) > np.ptp(points[best, 1])
@@ -286,15 +356,15 @@ def _grey_chain(points):
     for end in (0, -1):
         while True:
             before, last = (points[chain[1]], points[chain[0]]) if end == 0 else (points[chain[-2]], points[chain[-1]])
-            step = (last - before) / np.linalg.norm(last - before)
+            step = (last - before) / _length(last - before)
             options = []
             for k in range(len(points)):
                 if k in chain:
                     continue
                 move = points[k] - last
-                length = float(np.linalg.norm(move))
+                length = _length(move)
                 if 0.03 <= length <= GREY_STEP and np.degrees(
-                    np.arccos(np.clip(move @ step / length, -1.0, 1.0))
+                    np.arccos(np.clip(_dot(move, step) / length, -1.0, 1.0))
                 ) <= GREY_BEND:
                     options.append((length, k))
             if not options:
@@ -324,8 +394,19 @@ def patch_colour(source16: np.ndarray, corners: Sequence[Sequence[float]], rect:
 
     The pixels inside ``rect`` (chart view fractions) only pick the density
     histogram peak; the value is the mean of every pixel inside the corners
-    in that peak. Returns the code and the pixel count.
+    in that peak. Returns the code and the pixel count. The native library
+    measures it (step ``test_chart``).
     """
+    native = get_native_core(native_prepare.TEST_CHART)
+    if native is None:
+        return _patch_colour_python(source16, corners, rect)
+    transform = corner_map(corners)
+    return native_prepare.chart_patch_colour(
+        native, source16, np.linalg.inv(transform), _view_shape(source16, corners, FIND_SIZE), rect
+    )
+
+
+def _patch_colour_python(source16: np.ndarray, corners, rect) -> Tuple[np.ndarray, int]:
     transform = corner_map(corners)
     codes, places = _chart_view_codes(source16, transform, corners, FIND_SIZE)
     x0, y0, x1, y1 = (float(v) for v in rect)
@@ -345,8 +426,19 @@ def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> li
     Each patch: ``kind`` "grey" or "color", ``rect`` (a square inside the
     patch, chart view fractions, for display), ``code`` (the mean 16-bit code
     of every pixel in its histogram peak) and ``pixels`` (their count). Greys
-    come first, thin to dense on the negative.
+    come first, thin to dense on the negative. The native library finds them
+    (step ``test_chart``).
     """
+    native = get_native_core(native_prepare.TEST_CHART)
+    if native is None:
+        return _find_patches_python(source16, corners)
+    transform = corner_map(corners)
+    return native_prepare.chart_find_patches(
+        native, source16, np.linalg.inv(transform), _view_shape(source16, corners, FIND_SIZE)
+    )
+
+
+def _find_patches_python(source16: np.ndarray, corners) -> list:
     transform = corner_map(corners)
     codes, places = _chart_view_codes(source16, transform, corners, FIND_SIZE)
     if not len(codes):
@@ -376,11 +468,14 @@ def find_patches(source16: np.ndarray, corners: Sequence[Sequence[float]]) -> li
             continue
         patch = {"density": density[colour].mean(axis=0), "code": codes[colour].mean(axis=0),
                  "center": spot, "count": int(len(members)), "pixels": int(colour.sum())}
-        same = [other for other in found if np.linalg.norm(other["center"] - spot) < PLACE_RADIUS]
+        same = [other for other in found if _length(other["center"] - spot) < PLACE_RADIUS]
         if same:
             if same[0]["count"] >= patch["count"]:
                 continue
-            found.remove(same[0])
+            # Remove that patch by identity. ``found.remove`` compared the
+            # patches as dicts of arrays and raised ValueError whenever the
+            # patch was not the first one (found in port step 5, 2026-11-13).
+            found = [other for other in found if other is not same[0]]
         found.append(patch)
     if not found:
         return []

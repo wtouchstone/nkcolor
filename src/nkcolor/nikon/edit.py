@@ -612,9 +612,7 @@ class NikonEditSession:
             roll_base = np.asarray(conversion.base, dtype=np.float64)
         if roll_base is not None and np.all(np.isfinite(roll_base)):
             return roll_base - np.log10(exposures), "roll"
-        reading = roll_negative.find_film_base(
-            self.sources["editor"].astype(np.float64) / FS16
-        )
+        reading = roll_negative.find_film_base_codes(self.sources["editor"])
         frame_base = -np.log10(np.clip(reading.value, 1.0 / FS16, 1.0))
         if roll_base is None:
             status = "frame" if reading.ok else f"frame ({reading.reason})"
