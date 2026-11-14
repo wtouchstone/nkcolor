@@ -542,6 +542,15 @@ def package_nkscan_frame(
         },
         "evidence": [str(path.relative_to(destination)) for path in copied],
     }
+    command_source = source / "command.json"
+    if command_source.is_file():
+        # The film type the scan was made for; a slide renders with Nikon's
+        # slide tables (2026-11-13, ``nkcolor.nikon.slides``)
+        from nkcolor.nikon.slides import command_film
+
+        film = command_film(json.loads(command_source.read_text()))
+        if film is not None:
+            manifest["scan"]["film"] = film
     if "nikon_final_exposures" in record:
         # What the scanner used for the stored pixels
         manifest["scan"]["scanned_exposures"] = record["selected_exposures"]

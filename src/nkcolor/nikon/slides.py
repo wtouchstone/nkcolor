@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import struct
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -157,7 +157,60 @@ def slide_tables(family: SlideFamily, film: str, black: int = 0) -> np.ndarray:
     return _slide_tables_python(family, film, int(black))
 
 
+# The gamma 2.2 encode that ``LS5000.md3`` gives an 8-bit slide scan
+# (``0x10049bce``, double ``0x400199999999999a``). Nikon's 16-bit slide file
+# stays in linear light; the app shows and exports slides in this encode, as
+# Nikon's own 8-bit slide file is (2026-11-13).
+DISPLAY_GAMMA = _double(0x400199999999999A)
+
+
+@dataclass(frozen=True)
+class SlideCapture:
+    """What one slide scan needs for Nikon's slide tables."""
+
+    family: SlideFamily
+    film: str
+    #: The red black level ``n`` (LS-50, LS-5000 and LS-9000)
+    black: int = 0
+
+    def display_tables(self) -> np.ndarray:
+        """Nikon's slide tables followed by the gamma 2.2 encode."""
+        encode = _power_table(np.arange(65536, dtype=np.int64), DISPLAY_GAMMA)
+        return encode[slide_tables(self.family, self.film, self.black)]
+
+
+def command_film(command: object) -> Optional[str]:
+    """The ``--film`` value of an nkscan command line, or None."""
+    if not isinstance(command, (list, tuple)):
+        return None
+    for index, value in enumerate(command[:-1]):
+        if value == "--film":
+            return str(command[index + 1])
+    return None
+
+
+def capture_slide(manifest: Mapping[str, object], command: object = None) -> Optional[SlideCapture]:
+    """The slide tables of one capture, or None when it is not a slide scan
+    from a scanner with Nikon's slide tables.
+
+    The film comes from ``scan.film`` in the manifest, or from the nkscan
+    command line that the capture keeps (``evidence/command.json``).
+    """
+    scan = manifest.get("scan") if isinstance(manifest, Mapping) else None
+    film = scan.get("film") if isinstance(scan, Mapping) else None
+    if film is None:
+        film = command_film(command)
+    if film not in FILMS:
+        return None
+    scanner = manifest.get("scanner")
+    family = slide_family(scanner.get("model") if isinstance(scanner, Mapping) else None)
+    if family is None:
+        return None
+    return SlideCapture(family, str(film))
+
+
 __all__ = (
+    "DISPLAY_GAMMA",
     "FILMS",
     "KODACHROME",
     "LS8000_SLIDES",
@@ -165,7 +218,10 @@ __all__ = (
     "POSITIVE",
     "SLIDE_FAMILIES",
     "SMALL_SCANNER_SLIDES",
+    "SlideCapture",
     "SlideFamily",
+    "capture_slide",
+    "command_film",
     "slide_family",
     "slide_tables",
 )

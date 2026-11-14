@@ -74,3 +74,24 @@ def test_the_ls8000_and_ls4000_take_no_black_and_keep_a_positive():
 )
 def test_each_scanner_finds_its_module(model, family):
     assert slides.slide_family(model) is family
+
+
+def test_a_capture_names_its_slide_film_in_the_manifest_or_the_command():
+    model = {"scanner": {"model": "LS-50 ED"}}
+    from_command = slides.capture_slide(model, ["nkscan", "scan", "--film", "kodachrome"])
+    assert from_command == slides.SlideCapture(slides.SMALL_SCANNER_SLIDES, "kodachrome")
+    from_manifest = slides.capture_slide({**model, "scan": {"film": "positive"}})
+    assert from_manifest.film == "positive"
+    assert slides.capture_slide(model, ["nkscan", "scan", "--film", "negative"]) is None
+    assert slides.capture_slide({"scanner": {"model": "Epson V850"}, "scan": {"film": "positive"}}) is None
+
+
+def test_the_display_tables_add_nikons_8bit_slide_encode():
+    """LS5000.md3:0x10049bce gives an 8-bit slide P(t, 2.2); the app shows
+    every slide in that encode."""
+    capture = slides.SlideCapture(slides.SMALL_SCANNER_SLIDES, "positive")
+    shown = capture.display_tables()
+    tables = slides.slide_tables(slides.SMALL_SCANNER_SLIDES, "positive")
+    codes = np.arange(65536, dtype=np.float64)
+    encode = np.floor((codes / 65535.0) ** (1 / 2.2) * 65535.0 + 0.5).astype(np.uint16)
+    assert np.array_equal(shown, encode[tables])
