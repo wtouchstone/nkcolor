@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Tuple
 
@@ -144,6 +145,21 @@ def capture_pipeline(manifest: Mapping[str, object]) -> Optional[ScannerPipeline
     scanner = manifest.get("scanner")
     model = scanner.get("model") if isinstance(scanner, Mapping) else None
     return scanner_pipeline(model, capture_film(manifest))
+
+
+# Nikon's sRGB profile: the output of Nikon CMS (CML4 converts to it).
+NIKON_SRGB_PROFILE = ASSETS / "cml4" / "NksRGB.icm"
+
+
+@lru_cache(maxsize=1)
+def output_icc_profile() -> bytes:
+    """The ICC profile that exported files carry (2026-11-13).
+
+    With Nikon CMS on, the pixels are Nikon sRGB. With it off, they are
+    Nikon's CMS-off output, which the app shows as sRGB; the profile makes
+    other programs show the file as the app does.
+    """
+    return NIKON_SRGB_PROFILE.read_bytes()
 
 
 def supports_scanner_model(model: object) -> bool:

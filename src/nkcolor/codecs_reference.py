@@ -127,8 +127,9 @@ def encode_png(image: np.ndarray, level: Optional[int] = None) -> bytes:
     return encoded.tobytes()
 
 
-def write_tiff(path: Path, image: np.ndarray, compression: str) -> None:
-    """The TIFF export of ``export_service``."""
+def write_tiff(path: Path, image: np.ndarray, compression: str, icc: Optional[bytes] = None) -> None:
+    """The TIFF export of ``export_service``, with the colour profile as
+    tag 34675 when ``icc`` is given."""
     import tifffile
 
     tifffile.imwrite(
@@ -138,7 +139,42 @@ def write_tiff(path: Path, image: np.ndarray, compression: str) -> None:
         compression=None if compression == "none" else compression,
         predictor=compression != "none",
         metadata=None,
+        # ``extratags`` works in every tifffile version; ``iccprofile=`` is
+        # newer than the 2023 one in the test environment
+        extratags=[] if icc is None else [(34675, 7, len(icc), bytes(icc), True)],
     )
+
+
+def embed_icc(data: bytes, kind: str, icc: bytes, width: int, height: int) -> bytes:
+    """The reference of ``native_codecs.embed_icc`` (``codecs/icc.rs``)."""
+    data, icc = bytes(data), bytes(icc)
+    if len(icc) < 128 or icc[36:40] != b"acsp":
+        raise RuntimeError("The colour profile is not an ICC profile.")
+    if kind == "png":
+        body = b"ICC Profile\0\0" + zlib.compress(icc, 9)
+        chunk = struct.pack(">I", len(body)) + b"iCCP" + body
+        chunk += struct.pack(">I", zlib.crc32(b"iCCP" + body))
+        return data[:33] + chunk + data[33:]
+    if kind == "jpeg":
+        at = 2
+        if data[2:4] == b"\xff\xe0":
+            at += 2 + struct.unpack(">H", data[4:6])[0]
+        size = 65535 - 16
+        parts = [icc[i : i + size] for i in range(0, len(icc), size)]
+        segments = b"".join(
+            b"\xff\xe2" + struct.pack(">H", 16 + len(part)) + b"ICC_PROFILE\0"
+            + bytes([index + 1, len(parts)]) + part
+            for index, part in enumerate(parts)
+        )
+        return data[:at] + segments + data[at:]
+    if kind == "webp":
+        def riff_chunk(name, payload):
+            return name + struct.pack("<I", len(payload)) + payload + (b"\0" if len(payload) % 2 else b"")
+
+        vp8x = bytes([0x20, 0, 0, 0]) + struct.pack("<I", width - 1)[:3] + struct.pack("<I", height - 1)[:3]
+        body = b"WEBP" + riff_chunk(b"VP8X", vp8x) + riff_chunk(b"ICCP", icc) + data[12:]
+        return b"RIFF" + struct.pack("<I", len(body)) + body
+    raise ValueError("a colour profile goes into a PNG, JPEG or WebP file")
 
 
 def encode_webp(rgb8: np.ndarray, quality: int, method: int, lossless: bool) -> bytes:
@@ -163,4 +199,5 @@ __all__ = (
     "encode_webp",
     "resize_area",
     "write_tiff",
+    "embed_icc",
 )

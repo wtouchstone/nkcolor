@@ -14,7 +14,9 @@ registered as exact:
   the server's own ``encode_png``;
 - ``tiff_export``: the export TIFF of tifffile (none, Deflate, LZW,
   Zstandard);
-- ``webp``: the WebP export of imagecodecs.
+- ``webp``: the WebP export of imagecodecs;
+- the colour profile of an exported PNG, JPEG, WebP or TIFF file
+  (``embed_icc`` and ``write_tiff(..., icc=)``, 2026-11-13).
 
 The functions ask ``get_native_core(step)`` first and run the reference
 only when that returns None (a test selects it).
@@ -55,7 +57,9 @@ FUNCTIONS = (
     "nkcolor_png_encode",
     "nkcolor_png_encode_simple",
     "nkcolor_tiff_encode",
+    "nkcolor_tiff_encode_icc",
     "nkcolor_webp_encode",
+    "nkcolor_icc_embed",
 )
 
 
@@ -93,9 +97,16 @@ _SIGNATURES = {
         ctypes.c_void_p, ctypes.c_uint32, _size, _size, ctypes.c_uint32, ctypes.c_char_p,
         _size, _BUFFER,
     ),
+    "nkcolor_tiff_encode_icc": (
+        ctypes.c_void_p, ctypes.c_uint32, _size, _size, ctypes.c_uint32, ctypes.c_char_p,
+        _size, ctypes.c_char_p, _size, _BUFFER,
+    ),
     "nkcolor_webp_encode": (
         ctypes.c_void_p, _size, _size, _size, ctypes.c_float, ctypes.c_int32,
         ctypes.c_uint32, _BUFFER,
+    ),
+    "nkcolor_icc_embed": (
+        ctypes.c_uint32, ctypes.c_char_p, _size, ctypes.c_char_p, _size, _size, _size, _BUFFER,
     ),
 }
 
@@ -330,20 +341,46 @@ def encode_png_simple(rgb8: np.ndarray, compression: int = 3) -> bytes:
 _TIFF_COMPRESSION = {"none": 0, "deflate": 1, "lzw": 2, "zstd": 3}
 
 
-def write_tiff(path: Path, image: np.ndarray, compression: str) -> None:
-    """Write the export TIFF (uint8 or uint16 RGB) to ``path``."""
+def write_tiff(path: Path, image: np.ndarray, compression: str, icc: Optional[bytes] = None) -> None:
+    """Write the export TIFF (uint8 or uint16 RGB) to ``path``, with the ICC
+    colour profile ``icc`` as tag 34675 when it is given."""
     core = get_native_core(TIFF)
     if core is None:
-        reference.write_tiff(path, image, compression)
+        reference.write_tiff(path, image, compression, icc)
         return
     if compression not in _TIFF_COMPRESSION:
         raise ValueError("TIFF compression must be deflate, lzw, zstd or none")
     pixels = _rgb(image, (np.uint8, np.uint16))
     height, width = pixels.shape[:2]
     target = os.fsdecode(os.fspath(path)).encode("utf-8", "surrogatepass")
+    if icc is None:
+        _call(
+            core, "nkcolor_tiff_encode", pixels.ctypes.data, 8 * pixels.itemsize, width, height,
+            _TIFF_COMPRESSION[compression], target, len(target),
+        )
+        return
+    icc = bytes(icc)
     _call(
-        core, "nkcolor_tiff_encode", pixels.ctypes.data, 8 * pixels.itemsize, width, height,
-        _TIFF_COMPRESSION[compression], target, len(target),
+        core, "nkcolor_tiff_encode_icc", pixels.ctypes.data, 8 * pixels.itemsize, width, height,
+        _TIFF_COMPRESSION[compression], target, len(target), icc, len(icc),
+    )
+
+
+_ICC_KINDS = {"png": 0, "jpeg": 1, "webp": 2}
+
+
+def embed_icc(data: bytes, kind: str, icc: bytes, width: int, height: int) -> bytes:
+    """Put the ICC colour profile ``icc`` into an encoded PNG, JPEG or WebP
+    file. The pixel data does not change."""
+    if kind not in _ICC_KINDS:
+        raise ValueError("a colour profile goes into a PNG, JPEG or WebP file")
+    core = get_native_core(PNG)
+    if core is None:
+        return reference.embed_icc(data, kind, icc, width, height)
+    data, icc = bytes(data), bytes(icc)
+    return _call(
+        core, "nkcolor_icc_embed", _ICC_KINDS[kind], data, len(data), icc, len(icc),
+        int(width), int(height),
     )
 
 
@@ -372,6 +409,7 @@ __all__ = (
     "encode_jpeg_export",
     "encode_png",
     "encode_png_simple",
+    "embed_icc",
     "encode_webp",
     "resize_area",
     "write_tiff",

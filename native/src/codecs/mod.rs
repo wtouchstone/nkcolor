@@ -10,7 +10,8 @@
 //! - `png`: the PNG files of OpenCV with libpng, and of the server's own
 //!   `encode_png`, with the same C zlib;
 //! - `tiff`: the export TIFF of tifffile with libdeflate, LZW and zstd;
-//! - `webp`: the WebP export of imagecodecs with libwebp 1.6.0.
+//! - `webp`: the WebP export of imagecodecs with libwebp 1.6.0;
+//! - `icc`: the colour profile in an exported PNG, JPEG or WebP file.
 //!
 //! Python reaches it through `nkcolor.native_codecs`. An encoder returns its
 //! file in a `CodecBuffer` that Python frees with `nkcolor_codec_free`. On an
@@ -19,6 +20,7 @@
 use std::ffi::c_void;
 use std::slice;
 
+pub mod icc;
 pub mod jpeg;
 pub mod png;
 pub mod resize;
@@ -326,16 +328,101 @@ pub unsafe extern "C" fn nkcolor_tiff_encode(
         3 => tiff::Compression::Zstd,
         _ => return answer(out, Err("The TIFF compression is not known.".into())),
     };
+    unsafe { tiff_encode(picture, width, height, compression, path, path_length, None, out) }
+}
+
+/// The export TIFF with a colour profile (tag 34675). The other arguments
+/// are those of `nkcolor_tiff_encode`.
+///
+/// # Safety
+///
+/// As `nkcolor_tiff_encode`; `icc` must address `icc_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_tiff_encode_icc(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    compression: u32,
+    path: *const u8,
+    path_length: usize,
+    icc: *const u8,
+    icc_length: usize,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if icc.is_null() || icc_length == 0 {
+        return answer(out, Err("The colour profile is empty.".into()));
+    }
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the TIFF file is empty.".into()));
+    }
+    let count = width * height * 3;
+    let picture = match depth {
+        8 => tiff::Picture::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
+        16 => tiff::Picture::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
+        _ => return answer(out, Err("A TIFF export has 8 or 16 bits per sample.".into())),
+    };
+    let compression = match compression {
+        0 => tiff::Compression::None,
+        1 => tiff::Compression::Deflate,
+        2 => tiff::Compression::Lzw,
+        3 => tiff::Compression::Zstd,
+        _ => return answer(out, Err("The TIFF compression is not known.".into())),
+    };
+    let profile = unsafe { slice::from_raw_parts(icc, icc_length) };
+    unsafe { tiff_encode(picture, width, height, compression, path, path_length, Some(profile), out) }
+}
+
+/// # Safety
+///
+/// `path` must address `path_length` bytes or be null.
+#[allow(clippy::too_many_arguments)]
+unsafe fn tiff_encode(
+    picture: tiff::Picture<'_>,
+    width: usize,
+    height: usize,
+    compression: tiff::Compression,
+    path: *const u8,
+    path_length: usize,
+    icc: Option<&[u8]>,
+    out: *mut CodecBuffer,
+) -> i32 {
     if path.is_null() {
-        let result = tiff::encode_tiff(picture, width, height, compression).map(|parts| parts.concat());
+        let result = tiff::encode_tiff(picture, width, height, compression, icc).map(|parts| parts.concat());
         return answer(out, result);
     }
     let bytes = unsafe { slice::from_raw_parts(path, path_length) };
     let Ok(text) = std::str::from_utf8(bytes) else {
         return answer(out, Err("The TIFF path is not valid text.".into()));
     };
-    let result = tiff::write_tiff(std::path::Path::new(text), picture, width, height, compression);
+    let result = tiff::write_tiff(std::path::Path::new(text), picture, width, height, compression, icc);
     answer(out, result.map(|()| Vec::new()))
+}
+
+/// Put an ICC colour profile into an encoded PNG (`kind` 0), JPEG (1) or
+/// WebP (2) file. `width` and `height` are the picture's size (WebP needs
+/// them for its canvas).
+///
+/// # Safety
+///
+/// `file` must address `file_length` bytes and `icc` `icc_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_icc_embed(
+    kind: u32,
+    file: *const u8,
+    file_length: usize,
+    icc: *const u8,
+    icc_length: usize,
+    width: usize,
+    height: usize,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if file.is_null() || icc.is_null() {
+        return answer(out, Err("The file or the colour profile is missing.".into()));
+    }
+    let data = unsafe { slice::from_raw_parts(file, file_length) };
+    let profile = unsafe { slice::from_raw_parts(icc, icc_length) };
+    answer(out, icc::embed(kind, data, profile, width, height))
 }
 
 /// Encode an 8-bit RGB picture as a WebP file (imagecodecs settings).

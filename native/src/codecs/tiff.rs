@@ -313,6 +313,7 @@ enum Value {
     Long(Vec<u32>),
     Rational(u32, u32),
     Ascii(&'static [u8]),
+    Undefined(Vec<u8>),
 }
 
 impl Value {
@@ -322,6 +323,7 @@ impl Value {
             Value::Long(_) => 4,
             Value::Rational(..) => 5,
             Value::Ascii(_) => 2,
+            Value::Undefined(_) => 7,
         }
     }
 
@@ -331,6 +333,7 @@ impl Value {
             Value::Long(items) => items.len() as u32,
             Value::Rational(..) => 1,
             Value::Ascii(text) => text.len() as u32,
+            Value::Undefined(bytes) => bytes.len() as u32,
         }
     }
 
@@ -340,6 +343,7 @@ impl Value {
             Value::Long(items) => items.iter().flat_map(|v| v.to_le_bytes()).collect(),
             Value::Rational(a, b) => [a.to_le_bytes(), b.to_le_bytes()].concat(),
             Value::Ascii(text) => text.to_vec(),
+            Value::Undefined(bytes) => bytes.clone(),
         }
     }
 }
@@ -353,6 +357,7 @@ fn header(
     compression: Compression,
     rows_per_strip: usize,
     counts: &[u64],
+    icc: Option<&[u8]>,
 ) -> Result<(Vec<u8>, u64), String> {
     let strips = counts.len();
     let build = |offsets: &[u32]| -> Vec<(u16, Value)> {
@@ -374,6 +379,10 @@ fn header(
         ];
         if compression != Compression::None {
             tags.push((317, Value::Short(vec![2])));
+        }
+        // The colour profile, tag 34675 (2026-11-13)
+        if let Some(icc) = icc {
+            tags.push((34675, Value::Undefined(icc.to_vec())));
         }
         tags
     };
@@ -437,6 +446,7 @@ pub fn write_tiff(
     width: usize,
     height: usize,
     compression: Compression,
+    icc: Option<&[u8]>,
 ) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("The file {} cannot be written: {error}.", path.display());
     if compression == Compression::None {
@@ -444,7 +454,7 @@ pub fn write_tiff(
         check(picture, width, height)?;
         let row_bytes = width * 3 * picture.sample_bytes();
         let bits = (picture.sample_bytes() * 8) as u16;
-        let (head, _) = header(width, height, bits, compression, height, &[(row_bytes * height) as u64])?;
+        let (head, _) = header(width, height, bits, compression, height, &[(row_bytes * height) as u64], icc)?;
         let file = File::create(path).map_err(failed)?;
         let mut writer = BufWriter::with_capacity(1 << 20, file);
         writer.write_all(&head).map_err(failed)?;
@@ -470,7 +480,7 @@ pub fn write_tiff(
         }
         return writer.flush().map_err(failed);
     }
-    let parts = encode_tiff(picture, width, height, compression)?;
+    let parts = encode_tiff(picture, width, height, compression, icc)?;
     let file = File::create(path).map_err(failed)?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
     for part in parts {
@@ -502,6 +512,7 @@ pub fn encode_tiff(
     width: usize,
     height: usize,
     compression: Compression,
+    icc: Option<&[u8]>,
 ) -> Result<Vec<Vec<u8>>, String> {
     check(picture, width, height)?;
     let samples = width * height * 3;
@@ -510,7 +521,7 @@ pub fn encode_tiff(
     let bits = (sample_bytes * 8) as u16;
     if compression == Compression::None {
         let strip = picture.strip(width, 0, height, false).bytes().into_owned();
-        let (head, _) = header(width, height, bits, compression, height, &[strip.len() as u64])?;
+        let (head, _) = header(width, height, bits, compression, height, &[strip.len() as u64], icc)?;
         return Ok(vec![head, strip]);
     }
     let rows_per_strip = (262_144 / row_bytes).clamp(1, height);
@@ -527,7 +538,7 @@ pub fn encode_tiff(
     };
     let parts: Vec<Vec<u8>> = parts.into_iter().collect::<Result<_, _>>()?;
     let counts: Vec<u64> = parts.iter().map(|part| part.len() as u64).collect();
-    let (head, _) = header(width, height, bits, compression, rows_per_strip, &counts)?;
+    let (head, _) = header(width, height, bits, compression, rows_per_strip, &counts, icc)?;
     let mut out = Vec::with_capacity(parts.len() + 1);
     out.push(head);
     out.extend(parts);
