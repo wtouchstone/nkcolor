@@ -24,6 +24,16 @@ SUPPORTED_LS8000_SCANNERS = (
     "LS8000",
     "SUPERCOOLSCAN8000ED",
 )
+SUPPORTED_LS9000_SCANNERS = (
+    "LS9000",
+    "SUPERCOOLSCAN9000ED",
+)
+SUPPORTED_LS4000_SCANNERS = (
+    "LS4000",
+    "LS40",
+    "COOLSCANIVED",
+    "SUPERCOOLSCAN4000ED",
+)
 # Nikon Scan's two negative film types: colour (0x20) and black and white
 # (0x21). Each meter method names the one nkscan metered with.
 NEGATIVE = "negative"
@@ -55,6 +65,10 @@ class ScannerPipeline:
     # this scanner and film has been compared with it (user direction,
     # 2026-11-13: "mark it as not validated")
     validated: bool = True
+    # True when the analyzer rectangle comes from the meter record. nkscan
+    # records Nikon's crop for the scanner, holder and format of each pass;
+    # one scaled reference rectangle is right only for its own format
+    recorded_analyzer_rect: bool = False
 
     def analyzer_exposure(self, startup, meter):
         if self.variant is builder.LS8000_BUILDER:
@@ -113,8 +127,45 @@ SMALL_SCANNER_MONOCHROME_PIPELINE = replace(
     film=MONOCHROME_NEGATIVE,
     validated=False,
 )
-SCANNER_PIPELINES = (LS8000_PIPELINE, SMALL_SCANNER_PIPELINE)
-MONOCHROME_PIPELINES = {SMALL_SCANNER_PIPELINE.name: SMALL_SCANNER_MONOCHROME_PIPELINE}
+# LS9000.md3 is the LS5000.md3 code with the same characteristic, fixed table
+# and pass factors. LS4000.md3 (LS-4000 and LS-40) is the LS8000.md3 code
+# with the same data. Under emulation each module gives the captured
+# record's tables word for word (2026-11-13,
+# ``docs/research/35-ls9000-ls4000-frame-setup.md``). No Nikon Scan output
+# from these scanners has been compared.
+# NKLS9000_N.icm has the colour tags of NKLS5000_N.icm byte for byte, so the
+# LS-5000 CML4 tables apply. The LS-4000 has its own profile and no CML4
+# tables yet.
+LS9000_PIPELINE = replace(
+    SMALL_SCANNER_PIPELINE,
+    name="LS-9000",
+    aliases=SUPPORTED_LS9000_SCANNERS,
+    validated=False,
+    recorded_analyzer_rect=True,
+)
+LS9000_MONOCHROME_PIPELINE = replace(
+    SMALL_SCANNER_MONOCHROME_PIPELINE,
+    name="LS-9000 black and white negative",
+    aliases=SUPPORTED_LS9000_SCANNERS,
+    recorded_analyzer_rect=True,
+)
+LS4000_PIPELINE = replace(
+    LS8000_PIPELINE,
+    name="LS-4000/LS-40",
+    aliases=SUPPORTED_LS4000_SCANNERS,
+    cml4_profile="ls4000",
+    cms_supported=False,
+    # LS4000.md3:0x10034f84-0x100350b1, the LS-4000 35 mm rectangle
+    analyzer_reference_shape=(413, 281),
+    analyzer_reference_rect=(50, 36, 375, 245),
+    validated=False,
+    recorded_analyzer_rect=True,
+)
+SCANNER_PIPELINES = (LS9000_PIPELINE, LS8000_PIPELINE, LS4000_PIPELINE, SMALL_SCANNER_PIPELINE)
+MONOCHROME_PIPELINES = {
+    SMALL_SCANNER_PIPELINE.name: SMALL_SCANNER_MONOCHROME_PIPELINE,
+    LS9000_PIPELINE.name: LS9000_MONOCHROME_PIPELINE,
+}
 
 
 def scanner_pipeline(model: object, film: str = NEGATIVE) -> Optional[ScannerPipeline]:

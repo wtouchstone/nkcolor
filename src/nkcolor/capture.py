@@ -56,6 +56,8 @@ def parse_meter_record(path: Path) -> Dict[str, object]:
     nikon_final = None
     method = "generic"
     passes: List[Dict[str, object]] = []
+    # Nikon's measured rectangle of each pass, by pass number
+    rects: Dict[int, List[int]] = {}
     for raw_line in Path(path).read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if line.startswith("startup="):
@@ -66,6 +68,9 @@ def parse_meter_record(path: Path) -> Dict[str, object]:
             selected = _exposures(line.split("=", 1)[1])
         elif line.startswith("nikon_final="):
             nikon_final = _exposures(line.split("=", 1)[1])
+        elif line.startswith("analyzer_rect="):
+            number, coordinates = line.split("=", 1)[1].split(" ", 1)
+            rects[int(number)] = [int(value) for value in coordinates.split(",")]
         elif line.startswith("pass="):
             match = re.match(
                 r"pass=(\d+) dpi=(\d+) rows=(\d+) cols=(\d+) bits=(\d+) "
@@ -98,6 +103,8 @@ def parse_meter_record(path: Path) -> Dict[str, object]:
     }
     if nikon_final is not None:
         record["nikon_final_exposures"] = nikon_final
+    if rects:
+        record["analyzer_rects"] = rects
     return record
 
 
@@ -510,6 +517,11 @@ def package_nkscan_frame(
         first_pass = meter_passes[0]
         oriented_shape = (int(first_pass["cols"]), int(first_pass["rows"]))
         analyzer_rect = list(profile.analyzer_rectangle(oriented_shape))
+        # nkscan records Nikon's crop for the scanner, holder and format;
+        # the frame setup reads the last pass (2026-11-13)
+        recorded = record.get("analyzer_rects", {}).get(int(meter_passes[-1]["number"]))
+        if profile.recorded_analyzer_rect and recorded is not None and len(recorded) == 4:
+            analyzer_rect = list(recorded)
 
     manifest: Dict[str, object] = {
         "format": PROJECT_FORMAT if project_scan_name is not None else FORMAT,
