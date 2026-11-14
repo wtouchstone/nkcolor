@@ -32,6 +32,7 @@ from .profiles import (
     ScannerPipeline,
     capture_film,
     capture_pipeline,
+    capture_validated,
     scanner_pipeline,
     supports_cms_model,
     supports_nikon_negative_meter,

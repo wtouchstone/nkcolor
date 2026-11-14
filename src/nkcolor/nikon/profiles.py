@@ -51,6 +51,10 @@ class ScannerPipeline:
     analyzer_reference_shape: Tuple[int, int]
     analyzer_reference_rect: Tuple[int, int, int, int]
     film: str = NEGATIVE
+    # False when the port follows Nikon's code but no Nikon Scan output from
+    # this scanner and film has been compared with it (user direction,
+    # 2026-11-13: "mark it as not validated")
+    validated: bool = True
 
     def analyzer_exposure(self, startup, meter):
         if self.variant is builder.LS8000_BUILDER:
@@ -107,6 +111,7 @@ SMALL_SCANNER_MONOCHROME_PIPELINE = replace(
     characteristic_sha256=builder.MONOCHROME_RESOURCE_SHA256,
     cms_supported=False,
     film=MONOCHROME_NEGATIVE,
+    validated=False,
 )
 SCANNER_PIPELINES = (LS8000_PIPELINE, SMALL_SCANNER_PIPELINE)
 MONOCHROME_PIPELINES = {SMALL_SCANNER_PIPELINE.name: SMALL_SCANNER_MONOCHROME_PIPELINE}
@@ -160,6 +165,16 @@ def output_icc_profile() -> bytes:
     other programs show the file as the app does.
     """
     return NIKON_SRGB_PROFILE.read_bytes()
+
+
+def capture_validated(manifest: Mapping[str, object]) -> bool:
+    """Whether Nikon Scan output was compared with this capture's pipeline.
+
+    A capture with no exact pipeline counts as validated: it has nothing to
+    mark.
+    """
+    pipeline = capture_pipeline(manifest)
+    return pipeline is None or pipeline.validated
 
 
 def supports_scanner_model(model: object) -> bool:
