@@ -41,6 +41,7 @@ JPEG = register_step("jpeg", "Writes and reads JPEG files.").name
 PNG = register_step("png", "Writes PNG files.").name
 TIFF = register_step("tiff_export", "Writes the exported TIFF files.").name
 WEBP = register_step("webp", "Writes the exported WebP files.").name
+GRAY = register_step("gray", "Makes Nikon Scan's Grayscale picture from RGB.").name
 
 #: Codec functions version that this bridge needs.
 CODECS_VERSION = 1
@@ -60,6 +61,10 @@ FUNCTIONS = (
     "nkcolor_tiff_encode_icc",
     "nkcolor_webp_encode",
     "nkcolor_icc_embed",
+    "nkcolor_gray_from_rgb",
+    "nkcolor_jpeg_encode_gray",
+    "nkcolor_png_encode_gray",
+    "nkcolor_tiff_encode_gray",
 )
 
 
@@ -108,6 +113,18 @@ _SIGNATURES = {
     "nkcolor_icc_embed": (
         ctypes.c_uint32, ctypes.c_char_p, _size, ctypes.c_char_p, _size, _size, _size, _BUFFER,
     ),
+    "nkcolor_gray_from_rgb": (ctypes.c_void_p, ctypes.c_uint32, _size, _size, _BUFFER),
+    "nkcolor_jpeg_encode_gray": (
+        ctypes.c_void_p, _size, _size, _size, ctypes.c_int32, ctypes.c_uint32, _BUFFER,
+    ),
+    "nkcolor_png_encode_gray": (
+        ctypes.c_void_p, ctypes.c_uint32, _size, _size, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_uint32, _BUFFER,
+    ),
+    "nkcolor_tiff_encode_gray": (
+        ctypes.c_void_p, ctypes.c_uint32, _size, _size, ctypes.c_uint32, ctypes.c_char_p,
+        _size, ctypes.c_char_p, _size, _BUFFER,
+    ),
 }
 
 
@@ -150,6 +167,28 @@ def _rgb(image: np.ndarray, dtypes=(np.uint8,)) -> np.ndarray:
     if pixels.shape[0] == 0 or pixels.shape[1] == 0:
         raise ValueError("the picture is empty")
     return pixels
+
+
+def _gray(image: np.ndarray, dtypes=(np.uint8,)) -> np.ndarray:
+    pixels = np.ascontiguousarray(image)
+    if pixels.ndim != 2 or pixels.dtype not in dtypes:
+        names = " or ".join(np.dtype(item).name for item in dtypes)
+        raise TypeError(f"the gray picture must be an H by W {names} image")
+    if pixels.shape[0] == 0 or pixels.shape[1] == 0:
+        raise ValueError("the picture is empty")
+    return pixels
+
+
+def gray_from_rgb(image: np.ndarray) -> np.ndarray:
+    """Nikon Scan's Grayscale picture, ``(2 R + 5 G + B) >> 3`` per pixel
+    (``codecs/gray.rs``), at the depth of ``image``."""
+    core = get_native_core(GRAY)
+    if core is None:
+        return reference.gray_from_rgb(image)
+    pixels = _rgb(image, (np.uint8, np.uint16))
+    height, width = pixels.shape[:2]
+    data = _call(core, "nkcolor_gray_from_rgb", pixels.ctypes.data, 8 * pixels.itemsize, width, height)
+    return np.frombuffer(data, dtype=pixels.dtype).reshape(height, width).copy()
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +305,14 @@ def encode_jpeg_export(rgb8: np.ndarray, quality: int, chroma: str) -> bytes:
         return reference.encode_jpeg_export(rgb8, quality, chroma)
     if str(chroma) not in _CHROMA:
         raise ValueError("JPEG colour detail must be 444, 422 or 420")
+    if np.ndim(rgb8) == 2:
+        # Grayscale: one component, so the chroma setting has no effect
+        gray = _gray(rgb8)
+        height, width = gray.shape
+        return _call(
+            core, "nkcolor_jpeg_encode_gray", gray.ctypes.data, width, height, width,
+            int(quality), 1,
+        )
     pixels = _rgb(rgb8)
     height, width = pixels.shape[:2]
     luma_h, luma_v = _CHROMA[str(chroma)]
@@ -306,20 +353,22 @@ _OPENCV_DEFAULT = (1, 3, 0x10)
 
 
 def encode_png(image: np.ndarray, level: Optional[int] = None) -> bytes:
-    """An RGB uint8 or uint16 PNG as OpenCV writes it: with the export's
-    compression level, or with OpenCV's defaults when ``level`` is None."""
+    """An RGB or gray uint8 or uint16 PNG as OpenCV writes it: with the
+    export's compression level, or with OpenCV's defaults when ``level`` is
+    None. A two-dimensional picture is gray."""
     core = get_native_core(PNG)
     if core is None:
         return reference.encode_png(image, level)
-    pixels = _rgb(image, (np.uint8, np.uint16))
+    gray = np.ndim(image) == 2
+    pixels = _gray(image, (np.uint8, np.uint16)) if gray else _rgb(image, (np.uint8, np.uint16))
     height, width = pixels.shape[:2]
     if level is None:
         zlib_level, strategy, filters = _OPENCV_DEFAULT
     else:
         zlib_level, strategy, filters = min(max(int(level), 0), 9), 0, 0
     return _call(
-        core, "nkcolor_png_encode", pixels.ctypes.data, 8 * pixels.itemsize, width, height,
-        zlib_level, strategy, filters,
+        core, "nkcolor_png_encode_gray" if gray else "nkcolor_png_encode",
+        pixels.ctypes.data, 8 * pixels.itemsize, width, height, zlib_level, strategy, filters,
     )
 
 
@@ -342,17 +391,27 @@ _TIFF_COMPRESSION = {"none": 0, "deflate": 1, "lzw": 2, "zstd": 3}
 
 
 def write_tiff(path: Path, image: np.ndarray, compression: str, icc: Optional[bytes] = None) -> None:
-    """Write the export TIFF (uint8 or uint16 RGB) to ``path``, with the ICC
-    colour profile ``icc`` as tag 34675 when it is given."""
+    """Write the export TIFF (uint8 or uint16, RGB or gray) to ``path``, with
+    the ICC colour profile ``icc`` as tag 34675 when it is given. A
+    two-dimensional picture is gray."""
     core = get_native_core(TIFF)
     if core is None:
         reference.write_tiff(path, image, compression, icc)
         return
     if compression not in _TIFF_COMPRESSION:
         raise ValueError("TIFF compression must be deflate, lzw, zstd or none")
+    target = os.fsdecode(os.fspath(path)).encode("utf-8", "surrogatepass")
+    if np.ndim(image) == 2:
+        gray = _gray(image, (np.uint8, np.uint16))
+        height, width = gray.shape
+        profile = b"" if icc is None else bytes(icc)
+        _call(
+            core, "nkcolor_tiff_encode_gray", gray.ctypes.data, 8 * gray.itemsize, width, height,
+            _TIFF_COMPRESSION[compression], target, len(target), profile or None, len(profile),
+        )
+        return
     pixels = _rgb(image, (np.uint8, np.uint16))
     height, width = pixels.shape[:2]
-    target = os.fsdecode(os.fspath(path)).encode("utf-8", "surrogatepass")
     if icc is None:
         _call(
             core, "nkcolor_tiff_encode", pixels.ctypes.data, 8 * pixels.itemsize, width, height,

@@ -74,6 +74,13 @@ def encode_jpeg(rgb8: np.ndarray, quality: int = 92, chroma: str = "420") -> byt
 
 def encode_jpeg_export(rgb8: np.ndarray, quality: int, chroma: str) -> bytes:
     """The JPEG export: ``imagecodecs.jpeg8_encode`` with optimized tables."""
+    if np.ndim(rgb8) == 2:
+        # Grayscale (2026-11-13): one component, no chroma sampling
+        return bytes(
+            imagecodecs.jpeg8_encode(
+                np.ascontiguousarray(rgb8, dtype=np.uint8), level=int(quality), optimize=True
+            )
+        )
     return bytes(
         imagecodecs.jpeg8_encode(
             np.ascontiguousarray(rgb8, dtype=np.uint8),
@@ -121,7 +128,9 @@ def encode_png(image: np.ndarray, level: Optional[int] = None) -> bytes:
     compression level when ``level`` is given (the export) and OpenCV's
     defaults when it is not (the banding diagnostics plots)."""
     params = [] if level is None else [cv2.IMWRITE_PNG_COMPRESSION, int(level)]
-    success, encoded = cv2.imencode(".png", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), params)
+    # A two-dimensional picture is gray (2026-11-13)
+    picture = image if np.ndim(image) == 2 else cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    success, encoded = cv2.imencode(".png", picture, params)
     if not success:
         raise RuntimeError("could not encode the PNG export")
     return encoded.tobytes()
@@ -135,7 +144,8 @@ def write_tiff(path: Path, image: np.ndarray, compression: str, icc: Optional[by
     tifffile.imwrite(
         path,
         image,
-        photometric="rgb",
+        # A two-dimensional picture is gray (2026-11-13)
+        photometric="minisblack" if np.ndim(image) == 2 else "rgb",
         compression=None if compression == "none" else compression,
         predictor=compression != "none",
         metadata=None,
@@ -143,6 +153,15 @@ def write_tiff(path: Path, image: np.ndarray, compression: str, icc: Optional[by
         # newer than the 2023 one in the test environment
         extratags=[] if icc is None else [(34675, 7, len(icc), bytes(icc), True)],
     )
+
+
+def gray_from_rgb(image: np.ndarray) -> np.ndarray:
+    """The reference of ``native_codecs.gray_from_rgb``: Nikon Scan's
+    ``(2 R + 5 G + B) >> 3`` (``StdFilters2.dll:0x1001ae91``)."""
+    pixels = np.asarray(image)
+    wide = pixels.astype(np.uint32)
+    gray = (2 * wide[..., 0] + 5 * wide[..., 1] + wide[..., 2]) >> 3
+    return gray.astype(pixels.dtype)
 
 
 def embed_icc(data: bytes, kind: str, icc: bytes, width: int, height: int) -> bytes:

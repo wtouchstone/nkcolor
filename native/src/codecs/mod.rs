@@ -20,6 +20,7 @@
 use std::ffi::c_void;
 use std::slice;
 
+pub mod gray;
 pub mod icc;
 pub mod jpeg;
 pub mod png;
@@ -188,13 +189,40 @@ pub unsafe extern "C" fn nkcolor_jpeg_encode(
         return answer(out, Err("The picture for the JPEG file is empty.".into()));
     }
     let data = unsafe { slice::from_raw_parts(source, (height - 1) * stride + width * 3) };
-    let picture = jpeg::Rgb8 { data, width, height, stride };
+    let picture = jpeg::Picture8 { data, width, height, stride, channels: 3 };
     let options = jpeg::EncodeOptions {
         quality,
         luma_h: luma_h as usize,
         luma_v: luma_v as usize,
         optimize: optimize != 0,
     };
+    answer(out, jpeg::encode(&picture, &options).map_err(|error| sentence(error)))
+}
+
+/// Encode an 8-bit gray picture as a baseline JPEG file, as
+/// `imagecodecs.jpeg8_encode` writes a two-dimensional picture (2026-11-13).
+/// `optimize` is 1 for optimized Huffman tables.
+///
+/// # Safety
+///
+/// `source` must address `height` rows of `stride` bytes; `out` must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_jpeg_encode_gray(
+    source: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    quality: i32,
+    optimize: u32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 || stride < width {
+        return answer(out, Err("The picture for the JPEG file is empty.".into()));
+    }
+    let data = unsafe { slice::from_raw_parts(source, (height - 1) * stride + width) };
+    let picture = jpeg::Picture8 { data, width, height, stride, channels: 1 };
+    let options = jpeg::EncodeOptions { quality, luma_h: 1, luma_v: 1, optimize: optimize != 0 };
     answer(out, jpeg::encode(&picture, &options).map_err(|error| sentence(error)))
 }
 
@@ -272,6 +300,38 @@ pub unsafe extern "C" fn nkcolor_png_encode(
     answer(out, png::encode_libpng(samples, width, height, 3, &options))
 }
 
+/// Encode a gray picture as a PNG file (colour type 0), as OpenCV writes a
+/// two-dimensional picture (2026-11-13). The arguments are those of
+/// `nkcolor_png_encode`.
+///
+/// # Safety
+///
+/// `source` must address `width * height` samples of the given depth.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nkcolor_png_encode_gray(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    level: i32,
+    strategy: i32,
+    filters: u32,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the PNG file is empty.".into()));
+    }
+    let count = width * height;
+    let samples = match depth {
+        8 => png::Samples::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
+        16 => png::Samples::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
+        _ => return answer(out, Err("A PNG file has 8 or 16 bits per sample.".into())),
+    };
+    let options = png::LibpngOptions { level, strategy, filters: filters as u8 };
+    answer(out, png::encode_libpng(samples, width, height, 1, &options))
+}
+
 /// Encode an 8-bit RGB picture as the server's `encode_png` does.
 ///
 /// # Safety
@@ -312,23 +372,7 @@ pub unsafe extern "C" fn nkcolor_tiff_encode(
     path_length: usize,
     out: *mut CodecBuffer,
 ) -> i32 {
-    if source.is_null() || width == 0 || height == 0 {
-        return answer(out, Err("The picture for the TIFF file is empty.".into()));
-    }
-    let count = width * height * 3;
-    let picture = match depth {
-        8 => tiff::Picture::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
-        16 => tiff::Picture::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
-        _ => return answer(out, Err("A TIFF export has 8 or 16 bits per sample.".into())),
-    };
-    let compression = match compression {
-        0 => tiff::Compression::None,
-        1 => tiff::Compression::Deflate,
-        2 => tiff::Compression::Lzw,
-        3 => tiff::Compression::Zstd,
-        _ => return answer(out, Err("The TIFF compression is not known.".into())),
-    };
-    unsafe { tiff_encode(picture, width, height, compression, path, path_length, None, out) }
+    unsafe { tiff_entry(source, depth, width, height, 3, compression, path, path_length, None, out) }
 }
 
 /// The export TIFF with a colour profile (tag 34675). The other arguments
@@ -353,10 +397,56 @@ pub unsafe extern "C" fn nkcolor_tiff_encode_icc(
     if icc.is_null() || icc_length == 0 {
         return answer(out, Err("The colour profile is empty.".into()));
     }
+    let profile = unsafe { slice::from_raw_parts(icc, icc_length) };
+    unsafe { tiff_entry(source, depth, width, height, 3, compression, path, path_length, Some(profile), out) }
+}
+
+/// The Grayscale export TIFF: one sample per pixel (2026-11-13). The
+/// arguments are those of `nkcolor_tiff_encode_icc`; `icc` may be null.
+///
+/// # Safety
+///
+/// `source` must address `width * height` samples of the given depth;
+/// `path` must address `path_length` bytes or be null; `icc` must address
+/// `icc_length` bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_tiff_encode_gray(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    compression: u32,
+    path: *const u8,
+    path_length: usize,
+    icc: *const u8,
+    icc_length: usize,
+    out: *mut CodecBuffer,
+) -> i32 {
+    let profile = (!icc.is_null() && icc_length > 0).then(|| unsafe { slice::from_raw_parts(icc, icc_length) });
+    unsafe { tiff_entry(source, depth, width, height, 1, compression, path, path_length, profile, out) }
+}
+
+/// # Safety
+///
+/// `source` must address `width * height * channels` samples of the given
+/// depth; `path` must address `path_length` bytes or be null.
+#[allow(clippy::too_many_arguments)]
+unsafe fn tiff_entry(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    channels: usize,
+    compression: u32,
+    path: *const u8,
+    path_length: usize,
+    icc: Option<&[u8]>,
+    out: *mut CodecBuffer,
+) -> i32 {
     if source.is_null() || width == 0 || height == 0 {
         return answer(out, Err("The picture for the TIFF file is empty.".into()));
     }
-    let count = width * height * 3;
+    let count = width * height * channels;
     let picture = match depth {
         8 => tiff::Picture::Eight(unsafe { slice::from_raw_parts(source as *const u8, count) }),
         16 => tiff::Picture::Sixteen(unsafe { slice::from_raw_parts(source as *const u16, count) }),
@@ -369,34 +459,51 @@ pub unsafe extern "C" fn nkcolor_tiff_encode_icc(
         3 => tiff::Compression::Zstd,
         _ => return answer(out, Err("The TIFF compression is not known.".into())),
     };
-    let profile = unsafe { slice::from_raw_parts(icc, icc_length) };
-    unsafe { tiff_encode(picture, width, height, compression, path, path_length, Some(profile), out) }
-}
-
-/// # Safety
-///
-/// `path` must address `path_length` bytes or be null.
-#[allow(clippy::too_many_arguments)]
-unsafe fn tiff_encode(
-    picture: tiff::Picture<'_>,
-    width: usize,
-    height: usize,
-    compression: tiff::Compression,
-    path: *const u8,
-    path_length: usize,
-    icc: Option<&[u8]>,
-    out: *mut CodecBuffer,
-) -> i32 {
     if path.is_null() {
-        let result = tiff::encode_tiff(picture, width, height, compression, icc).map(|parts| parts.concat());
+        let result =
+            tiff::encode_tiff(picture, width, height, channels, compression, icc).map(|parts| parts.concat());
         return answer(out, result);
     }
     let bytes = unsafe { slice::from_raw_parts(path, path_length) };
     let Ok(text) = std::str::from_utf8(bytes) else {
         return answer(out, Err("The TIFF path is not valid text.".into()));
     };
-    let result = tiff::write_tiff(std::path::Path::new(text), picture, width, height, compression, icc);
+    let result = tiff::write_tiff(std::path::Path::new(text), picture, width, height, channels, compression, icc);
     answer(out, result.map(|()| Vec::new()))
+}
+
+/// Nikon Scan's Grayscale picture from an RGB picture (2026-11-13):
+/// `gray = (2 * R + 5 * G + B) >> 3` for each pixel, in integers.
+///
+/// `StdFilters2.dll`, "No-CMS ColorSpace Filter",
+/// `CStratoFilterColorSpace::ProcessTile` at `0x1001a9a0` (the RGB to gray
+/// case at `0x1001ae91`); `docs/research/37-grayscale-output.md`. `depth`
+/// is 8 or 16; `out` receives `width * height` samples of the same depth.
+///
+/// # Safety
+///
+/// `source` must address `width * height * 3` samples of the given depth.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_gray_from_rgb(
+    source: *const c_void,
+    depth: u32,
+    width: usize,
+    height: usize,
+    out: *mut CodecBuffer,
+) -> i32 {
+    if source.is_null() || width == 0 || height == 0 {
+        return answer(out, Err("The picture for the Grayscale conversion is empty.".into()));
+    }
+    let count = width * height * 3;
+    let result = match depth {
+        8 => Ok(gray::from_rgb(unsafe { slice::from_raw_parts(source as *const u8, count) })),
+        16 => {
+            let gray = gray::from_rgb(unsafe { slice::from_raw_parts(source as *const u16, count) });
+            Ok(gray.iter().flat_map(|value| value.to_ne_bytes()).collect())
+        }
+        _ => Err("The Grayscale conversion takes 8 or 16 bits per sample.".into()),
+    };
+    answer(out, result)
 }
 
 /// Put an ICC colour profile into an encoded PNG (`kind` 0), JPEG (1) or

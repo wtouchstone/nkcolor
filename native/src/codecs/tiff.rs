@@ -8,6 +8,9 @@
 //! - Strips: one strip without compression; with compression, strips of
 //!   `262144 // row bytes` rows (at least one row).
 //! - Predictor 2 (horizontal differencing per channel) before compression.
+//! - Grayscale (2026-11-13): one sample per pixel, as `photometric=
+//!   "minisblack"` writes it: one BitsPerSample value, PhotometricInterpretation
+//!   1, SamplesPerPixel 1 and no PlanarConfiguration tag.
 //! - Deflate: libdeflate 1.25 at level 6 in a zlib wrapper (compression tag
 //!   32946). LZW: the encoder of imagecodecs (`imcd_lzw_encode`). Zstandard:
 //!   zstd 1.5.7 at level 3 (tag 50000).
@@ -39,7 +42,7 @@ impl Compression {
     }
 }
 
-/// An RGB picture: `height` rows of `width * 3` samples.
+/// A picture: `height` rows of `width * channels` samples, RGB or gray.
 #[derive(Clone, Copy)]
 pub enum Picture<'a> {
     Eight(&'a [u8]),
@@ -56,15 +59,15 @@ impl Picture<'_> {
 
     /// Rows `first..last` as little-endian bytes, with predictor 2 when
     /// `predict` is true.
-    fn strip(&self, width: usize, first: usize, last: usize, predict: bool) -> Strip {
-        let samples = width * 3;
+    fn strip(&self, width: usize, channels: usize, first: usize, last: usize, predict: bool) -> Strip {
+        let samples = width * channels;
         match self {
             Picture::Eight(data) => {
                 let mut out = data[first * samples..last * samples].to_vec();
                 if predict {
                     for row in out.chunks_exact_mut(samples) {
-                        for x in (3..samples).rev() {
-                            row[x] = row[x].wrapping_sub(row[x - 3]);
+                        for x in (channels..samples).rev() {
+                            row[x] = row[x].wrapping_sub(row[x - channels]);
                         }
                     }
                 }
@@ -75,8 +78,8 @@ impl Picture<'_> {
                 let mut values = rows.to_vec();
                 if predict {
                     for row in values.chunks_exact_mut(samples) {
-                        for x in (3..samples).rev() {
-                            row[x] = row[x].wrapping_sub(row[x - 3]);
+                        for x in (channels..samples).rev() {
+                            row[x] = row[x].wrapping_sub(row[x - channels]);
                         }
                     }
                 }
@@ -350,9 +353,11 @@ impl Value {
 
 /// Header, IFD and tag values for the given strips; the strips start at the
 /// returned offset.
+#[allow(clippy::too_many_arguments)]
 fn header(
     width: usize,
     height: usize,
+    channels: usize,
     bits: u16,
     compression: Compression,
     rows_per_strip: usize,
@@ -364,19 +369,23 @@ fn header(
         let mut tags = vec![
             (256, Value::Long(vec![width as u32])),
             (257, Value::Long(vec![height as u32])),
-            (258, Value::Short(vec![bits; 3])),
+            (258, Value::Short(vec![bits; channels])),
             (259, Value::Short(vec![compression.tag()])),
-            (262, Value::Short(vec![2])),
+            // RGB, or gray with black at zero
+            (262, Value::Short(vec![if channels == 1 { 1 } else { 2 }])),
             (273, Value::Long(offsets.to_vec())),
-            (277, Value::Short(vec![3])),
+            (277, Value::Short(vec![channels as u16])),
             (278, Value::Long(vec![rows_per_strip as u32])),
             (279, Value::Long(counts.iter().map(|&c| c as u32).collect())),
             (282, Value::Rational(1, 1)),
             (283, Value::Rational(1, 1)),
-            (284, Value::Short(vec![1])),
-            (296, Value::Short(vec![1])),
-            (305, Value::Ascii(b"tifffile.py\0")),
         ];
+        // tifffile writes PlanarConfiguration only for several samples
+        if channels > 1 {
+            tags.push((284, Value::Short(vec![1])));
+        }
+        tags.push((296, Value::Short(vec![1])));
+        tags.push((305, Value::Ascii(b"tifffile.py\0")));
         if compression != Compression::None {
             tags.push((317, Value::Short(vec![2])));
         }
@@ -439,26 +448,28 @@ fn header(
     Ok((file, data_offset))
 }
 
-/// Write the export TIFF to `path`.
+/// Write the export TIFF to `path`. `channels` is 3 (RGB) or 1 (gray).
 pub fn write_tiff(
     path: &Path,
     picture: Picture<'_>,
     width: usize,
     height: usize,
+    channels: usize,
     compression: Compression,
     icc: Option<&[u8]>,
 ) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("The file {} cannot be written: {error}.", path.display());
     if compression == Compression::None {
         // Write the rows straight from the picture: no second full copy.
-        check(picture, width, height)?;
-        let row_bytes = width * 3 * picture.sample_bytes();
+        check(picture, width, height, channels)?;
+        let row_bytes = width * channels * picture.sample_bytes();
         let bits = (picture.sample_bytes() * 8) as u16;
-        let (head, _) = header(width, height, bits, compression, height, &[(row_bytes * height) as u64], icc)?;
+        let (head, _) =
+            header(width, height, channels, bits, compression, height, &[(row_bytes * height) as u64], icc)?;
         let file = File::create(path).map_err(failed)?;
         let mut writer = BufWriter::with_capacity(1 << 20, file);
         writer.write_all(&head).map_err(failed)?;
-        let samples = width * height * 3;
+        let samples = width * height * channels;
         match picture {
             Picture::Eight(data) => writer.write_all(&data[..samples]).map_err(failed)?,
             #[cfg(target_endian = "little")]
@@ -473,14 +484,14 @@ pub fn write_tiff(
                 let mut first = 0;
                 while first < height {
                     let last = (first + block).min(height);
-                    writer.write_all(&picture.strip(width, first, last, false).bytes()).map_err(failed)?;
+                    writer.write_all(&picture.strip(width, channels, first, last, false).bytes()).map_err(failed)?;
                     first = last;
                 }
             }
         }
         return writer.flush().map_err(failed);
     }
-    let parts = encode_tiff(picture, width, height, compression, icc)?;
+    let parts = encode_tiff(picture, width, height, channels, compression, icc)?;
     let file = File::create(path).map_err(failed)?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
     for part in parts {
@@ -489,18 +500,21 @@ pub fn write_tiff(
     writer.flush().map_err(failed)
 }
 
-fn check(picture: Picture<'_>, width: usize, height: usize) -> Result<(), String> {
+fn check(picture: Picture<'_>, width: usize, height: usize, channels: usize) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("The picture for the TIFF file is empty.".into());
+    }
+    if channels != 1 && channels != 3 {
+        return Err("The TIFF picture must be RGB or gray.".into());
     }
     let available = match picture {
         Picture::Eight(data) => data.len(),
         Picture::Sixteen(data) => data.len(),
     };
-    if available < width * height * 3 {
+    if available < width * height * channels {
         return Err("The TIFF picture buffer is too small.".into());
     }
-    if (width * height * 3 * picture.sample_bytes()) as u64 > CLASSIC_LIMIT {
+    if (width * height * channels * picture.sample_bytes()) as u64 > CLASSIC_LIMIT {
         return Err("The picture is too large for a classic TIFF file.".into());
     }
     Ok(())
@@ -511,17 +525,18 @@ pub fn encode_tiff(
     picture: Picture<'_>,
     width: usize,
     height: usize,
+    channels: usize,
     compression: Compression,
     icc: Option<&[u8]>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    check(picture, width, height)?;
-    let samples = width * height * 3;
+    check(picture, width, height, channels)?;
+    let samples = width * height * channels;
     let sample_bytes = picture.sample_bytes();
-    let row_bytes = width * 3 * sample_bytes;
+    let row_bytes = width * channels * sample_bytes;
     let bits = (sample_bytes * 8) as u16;
     if compression == Compression::None {
-        let strip = picture.strip(width, 0, height, false).bytes().into_owned();
-        let (head, _) = header(width, height, bits, compression, height, &[strip.len() as u64], icc)?;
+        let strip = picture.strip(width, channels, 0, height, false).bytes().into_owned();
+        let (head, _) = header(width, height, channels, bits, compression, height, &[strip.len() as u64], icc)?;
         return Ok(vec![head, strip]);
     }
     let rows_per_strip = (262_144 / row_bytes).clamp(1, height);
@@ -529,7 +544,7 @@ pub fn encode_tiff(
     let encode = |index: usize| -> Result<Vec<u8>, String> {
         let first = index * rows_per_strip;
         let last = (first + rows_per_strip).min(height);
-        compress(&picture.strip(width, first, last, true).bytes(), compression)
+        compress(&picture.strip(width, channels, first, last, true).bytes(), compression)
     };
     let parts: Vec<Result<Vec<u8>, String>> = if parallel::should_parallel(samples) {
         parallel::run(|| (0..strips).into_par_iter().map(encode).collect())
@@ -538,7 +553,7 @@ pub fn encode_tiff(
     };
     let parts: Vec<Vec<u8>> = parts.into_iter().collect::<Result<_, _>>()?;
     let counts: Vec<u64> = parts.iter().map(|part| part.len() as u64).collect();
-    let (head, _) = header(width, height, bits, compression, rows_per_strip, &counts, icc)?;
+    let (head, _) = header(width, height, channels, bits, compression, rows_per_strip, &counts, icc)?;
     let mut out = Vec::with_capacity(parts.len() + 1);
     out.push(head);
     out.extend(parts);

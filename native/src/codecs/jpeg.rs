@@ -18,6 +18,10 @@
 //!   is optimized.
 //! - The markers of `jcmarker.c`: JFIF 1.01, one DQT per table, SOF0, DHT,
 //!   SOS.
+//! - Grayscale (2026-11-13): `JCS_GRAYSCALE` in and out, as
+//!   `imagecodecs.jpeg8_encode` writes a two-dimensional picture: one
+//!   component (id 1, sampling 1x1, table 0), `grayscale_convert` copies the
+//!   samples, and only table 0 is written.
 //!
 //! The decoder reads the baseline files that this encoder writes. It repeats
 //! `jpeg_idct_islow`, `h2v1_fancy_upsample`, `h2v2_fancy_upsample` with the
@@ -328,6 +332,8 @@ struct Frame {
     mcus_per_row: usize,
     imcu_rows: usize,
     components: [Component; 3],
+    /// 3 (YCbCr) or 1 (gray); a gray frame uses only `components[0]`
+    count: usize,
 }
 
 fn div_round_up(a: usize, b: usize) -> usize {
@@ -335,7 +341,7 @@ fn div_round_up(a: usize, b: usize) -> usize {
 }
 
 impl Frame {
-    fn new(width: usize, height: usize, luma_h: usize, luma_v: usize) -> Frame {
+    fn new(width: usize, height: usize, luma_h: usize, luma_v: usize, count: usize) -> Frame {
         let max_h = luma_h;
         let max_v = luma_v;
         let component = |h: usize, v: usize, quant: usize| Component {
@@ -353,6 +359,7 @@ impl Frame {
             mcus_per_row: div_round_up(width, max_h * 8),
             imcu_rows: div_round_up(height, max_v * 8),
             components: [component(luma_h, luma_v, 0), component(1, 1, 1), component(1, 1, 1)],
+            count,
         }
     }
 
@@ -362,12 +369,14 @@ impl Frame {
     }
 }
 
-/// The source picture: RGB, 8 bits, `stride` bytes between rows.
-pub struct Rgb8<'a> {
+/// The source picture: RGB (3 channels) or gray (1), 8 bits, `stride`
+/// bytes between rows.
+pub struct Picture8<'a> {
     pub data: &'a [u8],
     pub width: usize,
     pub height: usize,
     pub stride: usize,
+    pub channels: usize,
 }
 
 /// The quantized coefficients of one iMCU row, in zig-zag order, for each
@@ -379,7 +388,7 @@ struct CoefRow {
 /// Build the component samples and coefficients of iMCU row `row`.
 fn transform_row(
     frame: &Frame,
-    source: &Rgb8<'_>,
+    source: &Picture8<'_>,
     colors: &ColorTables,
     divisors: &[[Divisor; 64]; 2],
     row: usize,
@@ -401,11 +410,18 @@ fn transform_row(
         .unwrap_or(0)
         .max(width);
     let mut planes = [vec![0u8; rows * wide], vec![0u8; rows * wide], vec![0u8; rows * wide]];
+    let channels = source.channels;
     for r in 0..rows {
         let source_row = (y0 + r).min(height - 1);
-        let line = &source.data[source_row * source.stride..source_row * source.stride + width * 3];
+        let line =
+            &source.data[source_row * source.stride..source_row * source.stride + width * channels];
         for x in 0..wide {
-            let px = x.min(width - 1) * 3;
+            let px = x.min(width - 1) * channels;
+            if frame.count == 1 {
+                // grayscale_convert copies the sample
+                planes[0][r * wide + x] = line[px];
+                continue;
+            }
             let ycc = colors.convert(line[px], line[px + 1], line[px + 2]);
             planes[0][r * wide + x] = ycc[0];
             planes[1][r * wide + x] = ycc[1];
@@ -416,7 +432,7 @@ fn transform_row(
     // last downsampled row (`expand_bottom_edge` after downsampling).
     let groups = div_round_up(height, max_v);
     let mut out: [Vec<[i16; 64]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for c in 0..3 {
+    for c in 0..frame.count {
         let comp = frame.components[c];
         let h_expand = frame.max_h / comp.h;
         let v_expand = frame.max_v / comp.v;
@@ -719,7 +735,7 @@ fn walk_block(block: &[i16; 64], last_dc: &mut i32, mut emit: impl FnMut(bool, u
 /// Visit the blocks of one iMCU row in MCU order.
 fn for_each_mcu_block(frame: &Frame, coefs: &CoefRow, mut visit: impl FnMut(usize, &[i16; 64])) {
     for mcu in 0..frame.mcus_per_row {
-        for c in 0..3 {
+        for c in 0..frame.count {
             let comp = frame.components[c];
             let across = frame.blocks_across(c);
             for by in 0..comp.v {
@@ -738,24 +754,31 @@ fn push_marker(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-/// Encode an RGB picture as a baseline JPEG file.
-pub fn encode(source: &Rgb8<'_>, options: &EncodeOptions) -> Result<Vec<u8>, &'static str> {
+/// Encode an RGB or gray picture as a baseline JPEG file.
+pub fn encode(source: &Picture8<'_>, options: &EncodeOptions) -> Result<Vec<u8>, &'static str> {
     if source.width == 0 || source.height == 0 {
         return Err("the picture is empty");
     }
     if source.width > 65_500 || source.height > 65_500 {
         return Err("the picture is too large for a JPEG file");
     }
-    if source.stride < source.width * 3
-        || source.data.len() < (source.height - 1) * source.stride + source.width * 3
+    let channels = source.channels;
+    if channels != 1 && channels != 3 {
+        return Err("the picture must be RGB or gray");
+    }
+    if source.stride < source.width * channels
+        || source.data.len() < (source.height - 1) * source.stride + source.width * channels
     {
         return Err("the picture buffer is too small");
     }
-    let (luma_h, luma_v) = (options.luma_h, options.luma_v);
+    // jpeg_set_colorspace(JCS_GRAYSCALE) samples its one component 1x1
+    let (luma_h, luma_v) = if channels == 1 { (1, 1) } else { (options.luma_h, options.luma_v) };
     if !matches!((luma_h, luma_v), (1, 1) | (2, 1) | (2, 2)) {
         return Err("the chroma sampling must be 4:4:4, 4:2:2 or 4:2:0");
     }
-    let frame = Frame::new(source.width, source.height, luma_h, luma_v);
+    let frame = Frame::new(source.width, source.height, luma_h, luma_v, channels);
+    // The tables a gray file uses and writes: table 0 only
+    let used_tables = if channels == 1 { 1 } else { 2 };
     let scale = quality_scaling(options.quality);
     let tables = [quant_table(&STD_LUMINANCE_QUANT, scale), quant_table(&STD_CHROMINANCE_QUANT, scale)];
     let mut divisors = [[Divisor { reciprocal: 0, correction: 0, shift: 0 }; 64]; 2];
@@ -817,7 +840,7 @@ pub fn encode(source: &Rgb8<'_>, options: &EncodeOptions) -> Result<Vec<u8>, &'s
     let mut out = Vec::with_capacity(source.width * source.height / 4 + 1024);
     out.extend_from_slice(&[0xFF, 0xD8]);
     push_marker(&mut out, 0xE0, &[b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
-    for (t, table) in tables.iter().enumerate() {
+    for (t, table) in tables.iter().enumerate().take(used_tables) {
         let mut body = vec![t as u8];
         for k in 0..64 {
             body.push(table[ZIGZAG_TO_NATURAL[k]] as u8);
@@ -827,12 +850,12 @@ pub fn encode(source: &Rgb8<'_>, options: &EncodeOptions) -> Result<Vec<u8>, &'s
     let mut sof = vec![8u8];
     sof.extend_from_slice(&(source.height as u16).to_be_bytes());
     sof.extend_from_slice(&(source.width as u16).to_be_bytes());
-    sof.push(3);
-    for (c, comp) in frame.components.iter().enumerate() {
+    sof.push(channels as u8);
+    for (c, comp) in frame.components.iter().enumerate().take(channels) {
         sof.extend_from_slice(&[(c + 1) as u8, ((comp.h << 4) | comp.v) as u8, comp.quant as u8]);
     }
     push_marker(&mut out, 0xC0, &sof);
-    for t in 0..2 {
+    for t in 0..used_tables {
         for (class, table) in [(0u8, &dc_tables[t]), (1u8, &ac_tables[t])] {
             let mut body = vec![(class << 4) | t as u8];
             body.extend_from_slice(&table.bits[1..]);
@@ -840,7 +863,11 @@ pub fn encode(source: &Rgb8<'_>, options: &EncodeOptions) -> Result<Vec<u8>, &'s
             push_marker(&mut out, 0xC4, &body);
         }
     }
-    push_marker(&mut out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+    if channels == 1 {
+        push_marker(&mut out, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
+    } else {
+        push_marker(&mut out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+    }
 
     let encoder = Encoder {
         dc_codes: [dc_tables[0].derive(), dc_tables[1].derive()],
@@ -1442,7 +1469,7 @@ mod tests {
         for (i, value) in data.iter_mut().enumerate() {
             *value = (i * 7 % 251) as u8;
         }
-        let source = Rgb8 { data: &data, width, height, stride: width * 3 };
+        let source = Picture8 { data: &data, width, height, stride: width * 3, channels: 3 };
         for (h, v) in [(1, 1), (2, 1), (2, 2)] {
             let options = EncodeOptions { quality: 95, luma_h: h, luma_v: v, optimize: h == 2 };
             let file = encode(&source, &options).unwrap();

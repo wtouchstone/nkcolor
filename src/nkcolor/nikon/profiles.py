@@ -167,6 +167,22 @@ def output_icc_profile() -> bytes:
     return NIKON_SRGB_PROFILE.read_bytes()
 
 
+# Nikon's gray gamma 2.2 profile. Nikon Scan embeds it in a Grayscale file
+# with CMS on and an sRGB output space (``NikonScan4.ds:0x100489c0``,
+# ``GetGrayProfile``; ``docs/research/37-grayscale-output.md``).
+NIKON_GRAY_PROFILE = ASSETS / "cml4" / "NKGrayG22.icm"
+
+
+@lru_cache(maxsize=1)
+def output_gray_icc_profile() -> bytes:
+    """The ICC profile that Grayscale exports carry (2026-11-13).
+
+    The gray pixels come from the same sRGB-encoded output as the RGB
+    exports, so they carry the gray profile with the same gamma 2.2.
+    """
+    return NIKON_GRAY_PROFILE.read_bytes()
+
+
 def capture_validated(manifest: Mapping[str, object]) -> bool:
     """Whether Nikon Scan output was compared with this capture's pipeline.
 

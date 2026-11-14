@@ -204,7 +204,8 @@ impl Filters {
 }
 
 /// Write a PNG file as OpenCV 4.12 and libpng 1.6.43 write it. `channels`
-/// is 3 (RGB, in that order in memory).
+/// is 3 (RGB, in that order in memory) or 1 (gray, colour type 0, as
+/// `cv2.imencode` writes a two-dimensional picture; 2026-11-13).
 pub fn encode_libpng(
     samples: Samples<'_>,
     width: usize,
@@ -212,8 +213,8 @@ pub fn encode_libpng(
     channels: usize,
     options: &LibpngOptions,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || channels != 3 {
-        return Err("The PNG picture must be a non-empty RGB picture.".into());
+    if width == 0 || height == 0 || (channels != 3 && channels != 1) {
+        return Err("The PNG picture must be a non-empty RGB or gray picture.".into());
     }
     if width > 0x7FFF_FFFF || height > 0x7FFF_FFFF {
         return Err("The picture is too large for a PNG file.".into());
@@ -235,7 +236,8 @@ pub fn encode_libpng(
     let row_bytes = width * channels * sample_bytes;
     let mut out = Vec::with_capacity(row_bytes * height / 2 + 1024);
     out.extend_from_slice(&SIGNATURE);
-    push_chunk(&mut out, b"IHDR", &ihdr(width, height, depth, 2));
+    let colour_type = if channels == 1 { 0 } else { 2 };
+    push_chunk(&mut out, b"IHDR", &ihdr(width, height, depth, colour_type));
 
     // png_write_IHDR: no filter set means all filters for 8 and 16 bits.
     let mut mask = if options.filters == 0 { ALL_FILTERS } else { options.filters };
