@@ -21,6 +21,7 @@ mod prepare;
 mod precalibration;
 mod roll;
 mod rolloff;
+mod slides;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_cpu_threads() -> u32 {

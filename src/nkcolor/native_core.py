@@ -264,6 +264,14 @@ class NativeCore:
             ctypes.c_uint8,
         )
         self.library.nkcolor_finish_builder_tables.restype = ctypes.c_int
+        # Nikon's slide tables (2026-11-13, ``nkcolor.nikon.slides``)
+        self.library.nkcolor_slide_tables.argtypes = (
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            _U16_POINTER,
+        )
+        self.library.nkcolor_slide_tables.restype = ctypes.c_int
         self.library.nkcolor_analyze_prescan_rgb16.argtypes = (
             _U16_POINTER,
             ctypes.c_size_t,
@@ -991,6 +999,14 @@ class NativeCore:
         )
         if status:
             raise RuntimeError(f"native builder finish failed with status {status}")
+        return output
+
+    def slide_tables(self, family: int, film: int, black: int) -> np.ndarray:
+        """Nikon's three slide tables (``native/src/slides.rs``)."""
+        output = np.empty((3, 65_536), dtype=np.uint16)
+        status = self.library.nkcolor_slide_tables(int(family), int(film), int(black), self._u16_pointer(output))
+        if status:
+            raise RuntimeError(f"native slide tables failed with status {status}")
         return output
 
     def analyze_prescan(
