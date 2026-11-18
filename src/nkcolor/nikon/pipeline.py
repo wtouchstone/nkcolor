@@ -51,8 +51,26 @@ def has_complete_nikon_evidence(manifest: Dict[str, object]) -> bool:
     meter = manifest.get("meter", {})
     if not isinstance(meter, dict) or meter.get("method") not in METER_METHOD_FILMS:
         return False
+    if not meter_passes_complete(manifest):
+        return False
     # A black and white negative needs a scanner whose B&W path is ported
     return capture_pipeline(manifest) is not None
+
+
+def meter_passes_complete(manifest: Dict[str, object]) -> bool:
+    """Whether every meter pass of the capture arrived whole.
+
+    A meter pass that ended early holds part of the frame. Nikon's frame
+    setup cannot read it (user report, 2026-11-18: a second scanner session
+    cut a pass to 140 of 558 lines, and the frame failed to open with "native
+    meter percentiles failed with status 2").
+    """
+    meter = manifest.get("meter", {})
+    passes = meter.get("passes", []) if isinstance(meter, dict) else []
+    return all(
+        not isinstance(item, dict) or item.get("complete", True) is not False
+        for item in passes
+    )
 
 
 def _triple(values: Dict[str, int]) -> np.ndarray:

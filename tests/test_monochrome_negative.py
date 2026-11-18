@@ -189,3 +189,17 @@ def test_a_colour_negative_does_not_get_the_grayscale_mix(tmp_path):
     settings = _grey_step_settings(False)
     inverted, _ = session.render_preview_inversion(settings, quality="display")
     assert np.array_equal(session.apply_cms_stage(inverted, settings), inverted)
+
+
+def test_a_short_meter_pass_is_not_complete_nikon_evidence():
+    """User report, 2026-11-18: a meter pass that ended early (140 of 558
+    lines) made Nikon's frame setup fail. Such a capture has no exact path."""
+    from nkcolor.nikon.pipeline import meter_passes_complete
+
+    manifest = {"scanner": {"model": "LS-50 ED"}, "meter": {
+        "method": "nikon-negative", "passes": [{"number": 1, "complete": True}],
+    }}
+    assert has_complete_nikon_evidence(manifest) and meter_passes_complete(manifest)
+    manifest["meter"]["passes"].append({"number": 2, "complete": False})
+    assert not meter_passes_complete(manifest)
+    assert not has_complete_nikon_evidence(manifest)
