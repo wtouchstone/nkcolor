@@ -19,7 +19,7 @@ and a frame shot in a light the film is not balanced for adds a third:
    film base, so film base stays put.
 
 Then one shared exposure step (``lift``) makes sure no channel is thinner
-than the scan anywhere, as the grey line does (``grey_line``): a thinner
+than the scan anywhere: a thinner
 density raises codes past full scale and clips. When even the largest step
 (``MAX_LIFT``) is not enough, the correction uses the largest step, the tables
 keep every thinner code at the scan's own value, and ``fit_warning`` names the
@@ -27,7 +27,7 @@ problem (user direction, 2026-11-07: "throw the exclamation but still try to
 render it").
 
 The tables run on the raw negative, to the scan and the meter alike, in the
-slot of the grey line (``NikonEditSession.light_variant``). Inputs are the
+first pre-calibration slot (``NikonEditSession.light_variant``). Inputs are the
 pixels (film base), the user's film type and each frame's light; the factors
 and shifts are constants of the film process.
 """

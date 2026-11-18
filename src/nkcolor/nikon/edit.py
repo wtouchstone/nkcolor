@@ -50,7 +50,6 @@ from .enhancement import (
 from .frame_context import NikonFrameContext, density_reference, density_span
 from .inversion import NikonRenderer
 from .lookup import apply_rgb_tables_python
-from . import grey_line as grey_line_module
 from . import light_conversion
 from . import ls5000_black
 from . import process_correction
@@ -593,7 +592,7 @@ class NikonEditSession:
         return PrecalibrationSettings.from_value(settings).is_identity
 
     def set_roll_conversion(self, conversion: Optional[roll_negative.RollConversion]) -> None:
-        """Replace the roll film base and grey line, and drop converted state."""
+        """Replace the roll film base and process correction, and drop converted state."""
         self.roll_conversion = conversion
         self._light_variant = None
         self._ls5000_builders = {}
@@ -628,25 +627,23 @@ class NikonEditSession:
         """Return the converted Nikon state, or None when nothing changes.
 
         The roll conversion runs on the raw negative before every other
-        pre-calibration control: the test chart grey line when it is on,
-        otherwise the frame's film process correction (film base, slopes and
-        light, ``process_correction``; 2026-11-05, it replaced the virtual
-        85). Film base comes from the roll measurement when it exists,
+        pre-calibration control: the frame's film process correction (film
+        base, slopes and light, ``process_correction``; 2026-11-05, it
+        replaced the virtual 85). Film base comes from the roll measurement when it exists,
         otherwise from this frame's uncropped scan. The meter image gets the
         same conversion in its own exposure coordinate, so Nikon builds its
         tables from it.
 
-        A black and white negative gets no conversion: the film base, process
-        and grey line tables are built on Nikon's colour negative curve set.
+        A black and white negative gets no conversion: the film base and
+        process tables are built on Nikon's colour negative curve set.
         """
         conversion = getattr(self, "roll_conversion", None)
-        path = None if conversion is None else conversion.grey_line
-        process = None if conversion is None or path is not None else conversion.process
+        process = None if conversion is None else conversion.process
         if process is not None and not process.active:
             process = None
         roll_base = None if conversion is None else np.asarray(conversion.base, dtype=np.float64)
         has_roll_base = roll_base is not None and bool(np.any(np.isfinite(roll_base)))
-        if path is None and process is None and not has_roll_base:
+        if process is None and not has_roll_base:
             return None
         if self.frame_context.profile.film != NEGATIVE:
             return None
@@ -661,25 +658,13 @@ class NikonEditSession:
         source_tables = meter_tables = None
         roll_black = None
         warning = None
-        if path is not None or process is not None:
+        if process is not None:
             assets = self.precalibration_builder.assets
             # The film base in the builder's density scale: start-up exposure
             builder_base = source_base + np.log10(
                 np.maximum(np.asarray(context.captured_exposures, dtype=np.float64), 1.0)
                 / np.maximum(np.asarray(context.startup_exposures, dtype=np.float64), 1.0)
             )
-        if path is not None:
-            source_tables = grey_line_module.tables(
-                path, assets.master, assets.templates, source_base, builder_base
-            )
-            meter_tables = grey_line_module.tables(
-                path, assets.master, assets.templates, meter_base, builder_base
-            )
-            if conversion.roll_balance:
-                # The moved film base sits on Nikon's grey line: one exposure in all channels
-                moved = grey_line_module.moves(path, assets.master, assets.templates, builder_base)[2]
-                roll_black = tuple(float(v) for v in builder_base + moved[:, 0])
-        elif process is not None:
             warning = process_correction.fit_warning(
                 process, assets.master, assets.templates, builder_base
             )
@@ -744,11 +729,10 @@ class NikonEditSession:
             captured_tables=None,
             captured_final_exposures=None,
             roll_black=roll_black,
-            # Nikon's per-frame colour balance runs with the test chart
-            # correction too. The chart makes a sunlit grey neutral on the
+            # Nikon's per-frame colour balance runs after the pre-calibration
+            # curves too. They make a sunlit grey neutral on the
             # negative; past that, Nikon takes over, and the Edit toggle can
-            # turn it off (user direction, 2026-11-02). It was off with the
-            # correction from 2026-10-30.
+            # turn it off (user direction, 2026-11-02).
             frame_balance=True,
         )
         variant = LightVariant(
@@ -1442,7 +1426,7 @@ class NikonEditSession:
         """The pixel tables and the reference of the density axis.
 
         The axis shows the negative as the pre-calibration controls see it:
-        after the roll conversion (grey line or process correction), measured
+        after the roll conversion (process correction), measured
         from the same reference the density curves use.
         """
         variant = self.light_variant()

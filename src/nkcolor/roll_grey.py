@@ -512,7 +512,7 @@ CURVE_POINTS = 9
 
 
 def neutralizing_curves(
-    scale: GreyScale, low: Sequence[float], high: Sequence[float], target=None,
+    scale, low: Sequence[float], high: Sequence[float], target=None, goal=None,
 ) -> Mapping[str, list]:
     """Pre-calibration curve points that make the grey scale neutral.
 
@@ -523,7 +523,10 @@ def neutralizing_curves(
     leave with. ``target(green)`` gives that density for each channel as a
     (3, n) array, from green's density on the grey scale; the web UI passes
     Nikon's grey line (``nikon.grey_line.line_above_base``, user direction
-    2026-11-07). Without it a grey leaves with equal densities. Green stays
+    2026-11-07). ``goal``, a (3, n) array, gives those densities directly,
+    one column per grey scale point (``nikon.grey_line.neutral_points``).
+    ``scale`` needs ``green``, ``red`` and ``blue``. Without either a grey
+    leaves with equal densities. Green stays
     straight. Each curve runs from input 0 to input 1. Film base (density 0)
     stays where it is in every channel, because it is every frame's black
     point; below it the curve is straight, and from it the curve runs
@@ -534,11 +537,19 @@ def neutralizing_curves(
     low = np.asarray(low, dtype=np.float64).reshape(3)
     high = np.asarray(high, dtype=np.float64).reshape(3)
     span = np.maximum(high - low, 1e-9)
-    green = np.asarray(scale.green, dtype=np.float64)
-    goal = np.stack([green] * 3) if target is None else np.asarray(target(green), dtype=np.float64)
+    def part(name):
+        return scale[name] if isinstance(scale, Mapping) else getattr(scale, name)
+
+    green = np.asarray(part("green"), dtype=np.float64)
+    if goal is not None:
+        goal = np.asarray(goal, dtype=np.float64).reshape(3, green.size)
+    elif target is not None:
+        goal = np.asarray(target(green), dtype=np.float64)
+    else:
+        goal = np.stack([green] * 3)
     curves = {"green": [[0.0, 0.0], [1.0, 1.0]]}
     for channel, name in ((0, "red"), (2, "blue")):
-        x = np.maximum.accumulate(np.asarray(getattr(scale, name), dtype=np.float64))
+        x = np.maximum.accumulate(np.asarray(part(name), dtype=np.float64))
         keep = np.r_[True, np.diff(x) > 1e-6]
         x, y = x[keep], goal[channel][keep]
         if len(x) < 2:

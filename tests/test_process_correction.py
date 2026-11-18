@@ -104,16 +104,6 @@ def test_an_edit_session_applies_the_correction_to_scan_and_meter():
     assert not np.array_equal(
         session.precalibration_model(settings).tables, plain.precalibration_model(settings).tables
     )
-    # The grey line, when on, replaces the correction
-    path = grey_line.fit_path(np.column_stack((np.linspace(0.6, 1.6, 6),) * 3))
-    with_line = NikonEditSession(
-        CAPTURE, roll_conversion=rn.RollConversion(base=base, grey_line=path, process=correction)
-    )
-    expected = grey_line.tables(
-        path, with_line.precalibration_builder.assets.master, with_line.precalibration_builder.assets.templates,
-        with_line.light_variant().source_base, with_line.builder_film_base(),
-    )
-    assert np.array_equal(with_line.light_variant().source_tables, expected)
 
 
 def test_a_film_base_past_the_largest_lift_warns_and_still_builds_tables():

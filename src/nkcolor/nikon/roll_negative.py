@@ -26,7 +26,6 @@ import numpy as np
 
 from .. import native_prepare
 from ..native_core import get_native_core
-from .grey_line import GreyPath
 from .process_correction import ProcessCorrection
 
 FS16 = 65535
@@ -241,19 +240,16 @@ def measure_roll(
 
 @dataclass(frozen=True)
 class RollConversion:
-    """What an edit session needs: roll base, grey line, process correction.
+    """What an edit session needs: roll base and process correction.
 
-    ``grey_line`` is the roll's test chart grey path (``grey_line``); None
-    when it is off. ``roll_balance`` gives every frame the roll's film base as
-    its black point; it needs the grey line. Nikon's per-frame colour balance
-    still runs (user direction, 2026-11-02). ``process`` is this frame's film
-    process correction (``process_correction``): film base, slopes and light
-    (2026-11-05). The grey line, when on, replaces it.
+    ``process`` is this frame's film process correction
+    (``process_correction``): film base, slopes and light (2026-11-05).
+    The test chart greys no longer move the negative in a step of their own;
+    they go into the pre-calibration density curves (``grey_line``,
+    2026-11-18).
     """
 
     base: np.ndarray                                  # (3,) normalized; NaN = none
-    grey_line: Optional[GreyPath] = None
-    roll_balance: bool = False
     process: Optional[ProcessCorrection] = None
 
     def fingerprint(self) -> str:
@@ -262,10 +258,6 @@ class RollConversion:
             # Kept from the removed slope match, so saved caches keep their keys
             "factors": None,
         }
-        if self.grey_line is not None:
-            value["grey_line"] = self.grey_line.to_mapping()
-        if self.roll_balance:
-            value["roll_balance"] = True
         if self.process is not None and self.process.active:
             value["process"] = self.process.to_mapping()
         packed = json.dumps(value, sort_keys=True).encode()
