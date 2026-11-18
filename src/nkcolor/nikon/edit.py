@@ -28,6 +28,7 @@ from nkcolor.image import (
     rgb16_to_rgb8,
 )
 from nkcolor import native_codecs
+from nkcolor import trace_hooks
 from nkcolor.native_core import file_backed, get_native_core
 
 from nkcolor.capture import CaptureBundle, to_nikon_exposures
@@ -65,7 +66,10 @@ from .profiles import CHANNELS, FS16, MONOCHROME_NEGATIVE, NEGATIVE
 #: One read of a scan file from disk at a time (performance trace,
 #: 2026-11-05): several thumbnails read different scans at once and the
 #: disk moved between the files. A file already in memory reads at once.
-_DISK_READS = threading.Lock()
+_DISK_READS = trace_hooks.TracedLock("scan-disk-reads")
+#: The highlight headroom reads one grid of about this many full scan pixels,
+#: over the whole frame; a crop takes its part of the grid.
+HEADROOM_PIXELS = 2_000_000
 
 
 class _PreviewSources(dict):
@@ -336,10 +340,12 @@ class NikonEditSession:
         roll_conversion: Optional[roll_negative.RollConversion] = None,
         raw_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
         preview_qualities: Optional[Iterable[str]] = None,
+        headroom_source: Optional[np.ndarray] = None,
     ):
         """``preview_qualities`` names the preview sizes built now; the others
         are built when first read. None builds all three. With none built
         and no ``source``, the full scan is read only when a caller needs it.
+        ``headroom_source`` is a saved ``headroom_grid`` of this scan, or None.
         """
         self.roll_conversion = roll_conversion
         self.bundle = bundle or CaptureBundle.load(
@@ -349,6 +355,7 @@ class NikonEditSession:
         self._full_source_path = self.bundle.path(scan["file"])
         self._full_source = None
         self._full_infrared = None
+        self._headroom_grid = None if headroom_source is None else headroom_source
         self.infrared_sources: Dict[str, np.ndarray] = {}
         self._cleaned_sources: Dict[Tuple[str, str], Tuple[np.ndarray, int]] = {}
         self._dust_cleaner = dust_cleaner or _clean_rgb_ir
@@ -483,7 +490,9 @@ class NikonEditSession:
     def full_source(self) -> np.ndarray:
         """Load full scan pixels only when full-detail work needs them."""
         if self._full_source is None:
-            self._full_source = self._read_full_source()
+            with trace_hooks.span("scan.read-full", transform=self._raw_transform is not None) as traced:
+                self._full_source = self._read_full_source()
+                traced["mb"] = round(self._full_source.nbytes / 1048576.0, 1)
             source = self._full_source
             self.full_source_shape = tuple(source.shape)
         return self._full_source
@@ -962,27 +971,50 @@ class NikonEditSession:
     def _headroom_samples(self, settings: EditSettings, bounds) -> np.ndarray:
         """The full scan pixels that the highlight headroom reads.
 
-        The headroom reads about 2 million pixels of the full scan. When the
-        full scan is not in memory yet, read only those rows and columns from
-        disk (Windows trace, 2026-11-18: each LS-8000 thumbnail read the whole
-        360 MB scan for them). The exposure step works per pixel, so the
-        result is the same. Dust removal and a raw or source transform need
-        the whole scan.
+        The headroom reads one grid of about ``HEADROOM_PIXELS`` full scan
+        pixels over the whole frame (``headroom_grid``); a crop takes its
+        part. The grid is read once per session, or comes with the prepared
+        previews. Until 2026-11-18 each render read its own sample from the
+        mapped scan file: on the Windows server the thumbnails queued on the
+        disk lock and page-faulted through the 360 MB scans, 30-40 s each
+        (trace of the Gold 200 Lakehouse roll).
         """
-        if (
-            self._full_source is not None
-            or settings.infrared_dust != "off"
-            or self._raw_transform is not None
-            or self._source_transform is not None
-        ):
+        if settings.infrared_dust != "off" or self._source_transform is not None:
             source = self.source_for(settings, "full")
             return source[_headroom_window(source.shape, bounds)]
-        pixels = self._read_full_pixels()[..., :3]
-        window = pixels[_headroom_window(pixels.shape, bounds)]
-        if file_backed(pixels):
-            with _DISK_READS:
-                window = np.array(window, order="C")
-        return to_nikon_exposures(np.ascontiguousarray(window), self.bundle.manifest)
+        grid = self.headroom_grid()
+        return np.ascontiguousarray(grid[_grid_window(self.full_source_shape, bounds)])
+
+    def headroom_grid(self) -> np.ndarray:
+        """The highlight headroom's grid of full scan pixels, at Nikon's
+        exposures and after the raw transform: every ``_headroom_step``-th
+        row and column of the full scan.
+
+        From the full scan when it is in memory or a raw transform needs it;
+        otherwise only the grid's rows are read from the scan file, in file
+        order.
+        """
+        grid = self._headroom_grid
+        if grid is not None:
+            return grid
+        with trace_hooks.span("headroom.grid") as traced:
+            step = _headroom_step(self.full_source_shape)
+            if self._full_source is not None or self._raw_transform is not None:
+                traced["from"] = "full scan"
+                grid = np.ascontiguousarray(self.full_source[::step, ::step])
+            else:
+                traced["from"] = "scan file rows"
+                pixels = self._read_full_pixels()[..., :3]
+                if file_backed(pixels):
+                    with _DISK_READS:
+                        rows = np.array(pixels[::step], order="C")
+                else:
+                    rows = pixels[::step]
+                grid = to_nikon_exposures(np.ascontiguousarray(rows[:, ::step]), self.bundle.manifest)
+            traced["step"] = step
+            traced["pixels"] = int(grid.shape[0] * grid.shape[1])
+        self._headroom_grid = grid
+        return grid
 
     def _cached_highlight_headroom(
         self,
@@ -1550,9 +1582,12 @@ class NikonEditSession:
         }
 
 
-def _headroom_window(shape, bounds) -> Tuple[slice, slice]:
-    """The rows and columns of a full scan that the highlight headroom reads:
-    the recovery bounds, sampled to about 2 million pixels."""
+def _headroom_step(shape) -> int:
+    """The highlight headroom grid's row and column step for a full scan."""
+    return max(1, int(np.ceil(np.sqrt(int(shape[0]) * int(shape[1]) / float(HEADROOM_PIXELS)))))
+
+
+def _crop_pixels(shape, bounds) -> Tuple[int, int, int, int]:
     height, width = int(shape[0]), int(shape[1])
     y0, y1, x0, x1 = 0, height, 0, width
     if bounds is not None:
@@ -1561,9 +1596,22 @@ def _headroom_window(shape, bounds) -> Tuple[slice, slice]:
         x1 = max(x0 + 1, min(width, int(np.ceil(right * width))))
         y0 = max(0, min(height - 1, int(np.floor(top * height))))
         y1 = max(y0 + 1, min(height, int(np.ceil(bottom * height))))
-    pixel_count = (y1 - y0) * (x1 - x0)
-    step = max(1, int(np.ceil(np.sqrt(pixel_count / 2_000_000.0))))
-    return slice(y0, y1, step), slice(x0, x1, step)
+    return y0, y1, x0, x1
+
+
+def _headroom_window(shape, bounds) -> Tuple[slice, slice]:
+    """The rows and columns of a full scan that the highlight headroom reads:
+    the headroom grid's pixels inside the recovery bounds."""
+    step = _headroom_step(shape)
+    y0, y1, x0, x1 = _crop_pixels(shape, bounds)
+    return slice(-(-y0 // step) * step, y1, step), slice(-(-x0 // step) * step, x1, step)
+
+
+def _grid_window(shape, bounds) -> Tuple[slice, slice]:
+    """The same pixels as ``_headroom_window``, as indices into the grid."""
+    step = _headroom_step(shape)
+    y0, y1, x0, x1 = _crop_pixels(shape, bounds)
+    return slice(-(-y0 // step), -(-y1 // step)), slice(-(-x0 // step), -(-x1 // step))
 
 
 def gray_rgb(image: np.ndarray) -> np.ndarray:

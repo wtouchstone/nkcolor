@@ -590,3 +590,20 @@ def test_highlight_headroom_reads_only_its_samples_and_matches_the_full_scan():
         assert list(sampled.highlight_recovery_cache.values.values()) == list(
             full.highlight_recovery_cache.values.values()
         )
+        # The grid is read once and reused: a saved grid gives the same
+        # headroom with no read of the scan at all (2026-11-18)
+        grid = sampled.headroom_grid()
+        assert grid is sampled.headroom_grid()
+        saved = NikonEditSession(capture, verify=False, preview_sources=previews, headroom_source=grid)
+        saved._read_full_pixels = lambda: (_ for _ in ()).throw(AssertionError("read the scan"))
+        saved.render(settings, "display", recovery_bounds=crop)
+        assert list(saved.highlight_recovery_cache.values.values()) == list(
+            full.highlight_recovery_cache.values.values()
+        )
+        # Another crop takes its part of the same grid
+        other = (0.2, 0.1, 0.7, 0.9)
+        sampled.render(settings, "display", recovery_bounds=other)
+        full.render(settings, "display", recovery_bounds=other)
+        assert sorted(sampled.highlight_recovery_cache.values.values()) == sorted(
+            full.highlight_recovery_cache.values.values()
+        )
