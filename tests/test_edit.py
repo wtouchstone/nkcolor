@@ -562,3 +562,31 @@ def test_preview_sizes_not_asked_for_are_built_when_first_read():
     assert np.array_equal(lazy.render(settings, "display")[0], eager.render(settings, "display")[0])
     partial = NikonEditSession(capture, preview_qualities=("display",))
     assert dict.__contains__(partial.sources, "display") and not dict.__contains__(partial.sources, "editor")
+
+
+def test_highlight_headroom_reads_only_its_samples_and_matches_the_full_scan():
+    """Windows trace, 2026-11-18: each LS-8000 thumbnail read the whole scan
+    for the highlight headroom. The sampled read gives the same headroom."""
+    root = Path(__file__).resolve().parents[2]
+    captures = [
+        root / "images/verification/ls8000/Packed Nikon Captures/LS-8000 Frame 2 - packed.tiff",
+        root / "images/verification/ls50/complete-20260902",
+    ]
+    captures = [path for path in captures if path.exists()]
+    if not captures:
+        pytest.skip("no verification captures")
+    crop = (0.024386, 0.025848, 0.996541, 0.975418)
+    settings = EditSettings.from_mapping({"cms": False, "highlight_recovery": True})
+    for capture in captures:
+        probe = NikonEditSession(capture, verify=False)
+        # The server opens a frame with its prepared previews from disk
+        previews = {name: probe.sources[name] for name in ("draft", "display", "editor")}
+        sampled = NikonEditSession(capture, verify=False, preview_sources=previews)
+        sampled.render(settings, "display", recovery_bounds=crop)
+        assert sampled._full_source is None
+        full = NikonEditSession(capture, verify=False)
+        full.full_source
+        full.render(settings, "display", recovery_bounds=crop)
+        assert list(sampled.highlight_recovery_cache.values.values()) == list(
+            full.highlight_recovery_cache.values.values()
+        )

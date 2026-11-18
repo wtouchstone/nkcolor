@@ -963,18 +963,10 @@ class NikonEditSession:
         bounds=None,
         source: Optional[np.ndarray] = None,
     ) -> float:
-        source = self.source_for(settings, "full") if source is None else source
-        if bounds is not None:
-            left, top, right, bottom = (float(value) for value in bounds)
-            height, width = source.shape[:2]
-            x0 = max(0, min(width - 1, int(np.floor(left * width))))
-            x1 = max(x0 + 1, min(width, int(np.ceil(right * width))))
-            y0 = max(0, min(height - 1, int(np.floor(top * height))))
-            y1 = max(y0 + 1, min(height, int(np.ceil(bottom * height))))
-            source = source[y0:y1, x0:x1]
-        pixel_count = source.shape[0] * source.shape[1]
-        step = max(1, int(np.ceil(np.sqrt(pixel_count / 2_000_000.0))))
-        source = source[::step, ::step]
+        if source is None:
+            source = self._headroom_samples(settings, bounds)
+        else:
+            source = source[_headroom_window(source.shape, bounds)]
         samples = []
         for row in range(0, source.shape[0], 128):
             corrected_codes = self._corrected_codes(
@@ -982,6 +974,31 @@ class NikonEditSession:
             )
             samples.append(custom_recovery.code_samples(corrected_codes, extended_tables))
         return custom_recovery.headroom_from_samples(np.concatenate(samples))
+
+    def _headroom_samples(self, settings: EditSettings, bounds) -> np.ndarray:
+        """The full scan pixels that the highlight headroom reads.
+
+        The headroom reads about 2 million pixels of the full scan. When the
+        full scan is not in memory yet, read only those rows and columns from
+        disk (Windows trace, 2026-11-18: each LS-8000 thumbnail read the whole
+        360 MB scan for them). The exposure step works per pixel, so the
+        result is the same. Dust removal and a raw or source transform need
+        the whole scan.
+        """
+        if (
+            self._full_source is not None
+            or settings.infrared_dust != "off"
+            or self._raw_transform is not None
+            or self._source_transform is not None
+        ):
+            source = self.source_for(settings, "full")
+            return source[_headroom_window(source.shape, bounds)]
+        pixels = self._read_full_pixels()[..., :3]
+        window = pixels[_headroom_window(pixels.shape, bounds)]
+        if file_backed(pixels):
+            with _DISK_READS:
+                window = np.array(window, order="C")
+        return to_nikon_exposures(np.ascontiguousarray(window), self.bundle.manifest)
 
     def _cached_highlight_headroom(
         self,
@@ -1547,6 +1564,22 @@ class NikonEditSession:
             "red": float(np.median(control_y[0] - control_y[1])),
             "blue": float(np.median(control_y[2] - control_y[1])),
         }
+
+
+def _headroom_window(shape, bounds) -> Tuple[slice, slice]:
+    """The rows and columns of a full scan that the highlight headroom reads:
+    the recovery bounds, sampled to about 2 million pixels."""
+    height, width = int(shape[0]), int(shape[1])
+    y0, y1, x0, x1 = 0, height, 0, width
+    if bounds is not None:
+        left, top, right, bottom = (float(value) for value in bounds)
+        x0 = max(0, min(width - 1, int(np.floor(left * width))))
+        x1 = max(x0 + 1, min(width, int(np.ceil(right * width))))
+        y0 = max(0, min(height - 1, int(np.floor(top * height))))
+        y1 = max(y0 + 1, min(height, int(np.ceil(bottom * height))))
+    pixel_count = (y1 - y0) * (x1 - x0)
+    step = max(1, int(np.ceil(np.sqrt(pixel_count / 2_000_000.0))))
+    return slice(y0, y1, step), slice(x0, x1, step)
 
 
 def gray_rgb(image: np.ndarray) -> np.ndarray:
