@@ -61,7 +61,7 @@ from . import roll_negative
 _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
 from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, ShadowRolloff, correct_linear
-from .profiles import CHANNELS, FS16, NEGATIVE
+from .profiles import CHANNELS, FS16, MONOCHROME_NEGATIVE, NEGATIVE
 
 #: One read of a scan file from disk at a time (performance trace,
 #: 2026-11-05): several thumbnails read different scans at once and the
@@ -466,6 +466,10 @@ class NikonEditSession:
         self.templates = assets.templates
         self.fixed = assets.fixed
         self.cms_supported = context.cms_supported
+        # A black and white negative ends in Nikon Scan's Grayscale mix where
+        # a colour negative ends in Nikon CMS (user report, 2026-11-17: "these
+        # should be monochrome").
+        self.monochrome = context.profile.film == MONOCHROME_NEGATIVE
         self.build_cache = self.precalibration_builder.cache
         self.highlight_recovery_cache = NikonBuildCache(capacity=4)
         self._light_variant: Optional[LightVariant] = None
@@ -1063,13 +1067,26 @@ class NikonEditSession:
         """Return the DEE result. Never change `image` (see `apply_drag_stage`)."""
         return apply_dee(image, settings.enhancement, in_place=False)
 
+    def cms_on(self, settings: EditSettings) -> bool:
+        """Whether Nikon CMS runs for these settings on this capture.
+
+        A capture whose pipeline has no Nikon CMS (black and white negatives,
+        the LS-4000) renders with CMS off, as a file without Nikon data does.
+        The request for CMS is not an error (user report, 2026-11-17).
+        """
+        return bool(settings.cms and self.cms_supported)
+
     def apply_cms_stage(
         self,
         image: np.ndarray,
         settings: EditSettings,
     ) -> np.ndarray:
-        if settings.cms:
+        """The last Nikon stage: Nikon CMS, or the Grayscale mix of a black
+        and white negative. Never change ``image``."""
+        if self.cms_on(settings):
             return self.nikon_renderer.apply_cms(image)
+        if self.monochrome:
+            return gray_rgb(image)
         return image
 
     def _render_source(
@@ -1130,7 +1147,7 @@ class NikonEditSession:
             "render_ms": (perf_counter() - started) * 1000.0,
             "shape": list(output.shape),
             "final_exposures": [int(value) for value in parameters.final_exposures],
-            "cms": settings.cms,
+            "cms": self.cms_on(settings),
             "enhancement": list(settings.enhancement.active_names()),
             "enhancement_ms": enhancement_ms,
         }
@@ -1159,7 +1176,7 @@ class NikonEditSession:
             "shape": list(output.shape),
             "final_exposures": [int(value) for value in parameters.final_exposures],
             "table_words_changed": int(np.count_nonzero(tables)),
-            "cms": settings.cms,
+            "cms": self.cms_on(settings),
             "enhancement": list(settings.enhancement.active_names()),
             "enhancement_ms": enhancement_ms,
         }
@@ -1175,7 +1192,7 @@ class NikonEditSession:
         highlight recovery) are refused, and so is CMS.
         """
         if (
-            settings.cms
+            self.cms_on(settings)
             or settings.highlight_recovery
             or settings.infrared_dust != "off"
             or settings.enhancement.active_names()
@@ -1337,8 +1354,18 @@ class NikonEditSession:
         Without `in_place`, `image` stays unchanged and the result is one new
         array. Returns the image, its timing, and the worker count.
         """
-        if not settings.cms:
-            return image, {"cms": 0.0}, 0
+        if not self.cms_on(settings):
+            if not self.monochrome:
+                return image, {"cms": 0.0}, 0
+            stage_started = perf_counter()
+            if in_place:
+                image[...] = native_codecs.gray_from_rgb(image)[..., None]
+                output = image
+            else:
+                output = gray_rgb(image)
+            if progress:
+                progress("applying Grayscale", 1.0)
+            return output, {"cms": (perf_counter() - stage_started) * 1000.0}, 0
         stage_started = perf_counter()
         output = image if in_place else np.empty_like(image)
         rows = list(range(0, image.shape[0], tile_rows))
@@ -1522,6 +1549,13 @@ class NikonEditSession:
         }
 
 
+def gray_rgb(image: np.ndarray) -> np.ndarray:
+    """Nikon Scan's Grayscale mix, ``(2 R + 5 G + B) >> 3`` (Rust,
+    ``codecs/gray.rs``), in all three channels of a new RGB image."""
+    gray = native_codecs.gray_from_rgb(image)
+    return np.repeat(gray[..., None], 3, axis=2)
+
+
 def full_base_metadata(
     inversion: Dict[str, object],
     settings: "EditSettings",
@@ -1533,7 +1567,7 @@ def full_base_metadata(
     """Combine the Full detail stage records into the base-image metadata."""
     metadata = dict(inversion)
     metadata["render_ms"] = render_ms
-    metadata["cms"] = settings.cms
+    metadata["cms"] = settings.cms and cms_workers > 0
     metadata["enhancement"] = list(settings.enhancement.active_names())
     metadata["timings_ms"] = {
         **dict(inversion.get("timings_ms", {})),

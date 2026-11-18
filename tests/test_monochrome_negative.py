@@ -133,3 +133,59 @@ def test_pre_calibration_does_not_convert_a_black_and_white_negative(tmp_path):
     assert session.light_variant() is None
     image, _ = session.render(EditSettings.from_mapping({"cms": False}), quality="display")
     assert image.ndim == 3 and image.shape[2] == 3
+
+
+def _grey_step_settings(cms: bool) -> EditSettings:
+    return EditSettings.from_mapping({"cms": cms})
+
+
+def test_a_black_and_white_negative_renders_when_cms_is_asked_for(tmp_path):
+    """User report, 2026-11-17: B&W scans on the LS-50 failed with "Nikon CMS
+    is not available for this scanner". The pipeline has no CMS, so a request
+    for CMS renders as CMS off, as a file without Nikon data does."""
+    session = NikonEditSession(_bw_capture(tmp_path).root)
+    assert not session.cms_supported
+    on, on_metadata = session.render(_grey_step_settings(True), quality="display")
+    off, off_metadata = session.render(_grey_step_settings(False), quality="display")
+    assert np.array_equal(on, off)
+    assert on_metadata["cms"] is False and off_metadata["cms"] is False
+    full, full_metadata = session.render_full_base(_grey_step_settings(True))
+    assert full_metadata["cms"] is False
+    assert full.dtype == np.uint16
+
+
+def test_a_black_and_white_negative_ends_in_nikon_scans_grayscale_mix(tmp_path):
+    """User report, 2026-11-17: "these should be monochrome". The last Nikon
+    stage of a B&W negative is Nikon Scan's Grayscale mix,
+    ``(2 R + 5 G + B) >> 3`` (``StdFilters2.dll:0x1001ae91``), in all three
+    channels, at preview and at full resolution."""
+    session = NikonEditSession(_bw_capture(tmp_path).root)
+    assert session.monochrome
+    settings = _grey_step_settings(True)
+    inverted, _ = session.render_preview_inversion(settings, quality="display")
+    # Nikon's frame setup balances the three B&W channels apart from each other
+    assert not np.array_equal(inverted[..., 0], inverted[..., 2])
+    shown, _ = session.render_post_cms(settings, quality="display")
+    wide = inverted.astype(np.uint32)
+    expected = ((2 * wide[..., 0] + 5 * wide[..., 1] + wide[..., 2]) >> 3).astype(np.uint16)
+    for channel in range(3):
+        assert np.array_equal(shown[..., channel], expected)
+    full, _ = session.render_full_base(settings)
+    assert np.array_equal(full[..., 0], full[..., 1])
+    assert np.array_equal(full[..., 1], full[..., 2])
+    # The input of the stage is never changed
+    copy = inverted.copy()
+    session.apply_cms_stage(inverted, settings)
+    assert np.array_equal(inverted, copy)
+
+
+def test_a_colour_negative_does_not_get_the_grayscale_mix(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    _write_bw_frame(root, method="nikon-negative")
+    bundle = package_nkscan_frame(root, tmp_path / "capture", nkscan_version="0.17.0", scanner_model="LS-50 ED")
+    session = NikonEditSession(bundle.root)
+    assert not session.monochrome
+    settings = _grey_step_settings(False)
+    inverted, _ = session.render_preview_inversion(settings, quality="display")
+    assert np.array_equal(session.apply_cms_stage(inverted, settings), inverted)
