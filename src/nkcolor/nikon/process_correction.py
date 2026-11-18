@@ -76,6 +76,10 @@ TUNGSTEN_ON_DAYLIGHT = tuple(-v for v in DAYLIGHT_ON_TUNGSTEN)
 
 FILM_TYPES = ("c41", "ecn2")
 LIGHTS = ("daylight", "tungsten")
+#: A frame's light (user direction, 2026-11-18: "our 4 settings plus a 5th
+#: exclude from neutralize setting"). An excluded frame gets no light shift.
+FRAME_LIGHTS = ("daylight", "tungsten", "flash", "overcast")
+EXCLUDE = "exclude"
 #: The lights a roll's test charts can be shot in (user direction,
 #: 2026-11-09: "tungsten, sunlight, flash, overcast").
 CHART_LIGHTS = ("tungsten", "sunlight", "flash", "overcast")
@@ -83,26 +87,32 @@ CHART_LIGHTS = ("tungsten", "sunlight", "flash", "overcast")
 #: green, blue, relative to green: Kodak's 500T layer sensitivities under a
 #: 3200K blackbody, D55, and the CIE daylight spectra at 6000K (flash) and
 #: 7000K (overcast). ``tools/compute_light_shift.py`` in the workspace
-#: reproduces them. Tungsten is the opposite of ``DAYLIGHT_ON_TUNGSTEN``.
+#: reproduces them. Tungsten gives more red and less blue than sunlight, so
+#: its change is ``DAYLIGHT_ON_TUNGSTEN`` (the shift that undoes it).
 LIGHT_CHANGE = {
-    "tungsten": TUNGSTEN_ON_DAYLIGHT,
+    "tungsten": DAYLIGHT_ON_TUNGSTEN,
     "sunlight": (0.0, 0.0, 0.0),
     "flash": (-0.026, 0.0, 0.045),
     "overcast": (-0.064, 0.0, 0.115),
 }
 #: The light each film balance is made for.
 BALANCE_LIGHT = {"daylight": "sunlight", "tungsten": "tungsten"}
+#: A frame light's entry in ``LIGHT_CHANGE``.
+FRAME_LIGHT_CHANGE = {"daylight": "sunlight", "tungsten": "tungsten", "flash": "flash", "overcast": "overcast"}
 
 
 def chart_light_change(chart_light: str, balance: str) -> Tuple[float, float, float]:
     """The exposure change the charts' light gave each layer, against the
-    light the film is balanced for, in log exposure (red, green, blue)."""
-    if chart_light not in CHART_LIGHTS:
-        raise ValueError("the test chart light must be tungsten, sunlight, flash or overcast")
+    light the film is balanced for, in log exposure (red, green, blue).
+    ``chart_light`` is a frame light (``FRAME_LIGHTS``) or a ``CHART_LIGHTS``
+    name."""
+    key = FRAME_LIGHT_CHANGE.get(chart_light, chart_light)
+    if key not in CHART_LIGHTS:
+        raise ValueError("the test chart light must be daylight, tungsten, flash or overcast")
     if balance not in LIGHTS:
         raise ValueError("the film balance must be daylight or tungsten")
     own = LIGHT_CHANGE[BALANCE_LIGHT[balance]]
-    return tuple(float(a - b) for a, b in zip(LIGHT_CHANGE[chart_light], own))
+    return tuple(float(a - b) for a, b in zip(LIGHT_CHANGE[key], own))
 
 
 @dataclass(frozen=True)
@@ -141,8 +151,10 @@ def for_frame(
 
     ``film_type`` is "c41" or "ecn2". ``ecn2_development``: C-41 film
     developed in ECN-2 (film base correction only, 2026-11-05). ``balance``:
-    the light the film is balanced for. ``frame_light``: the frame's light, or
-    None when the roll has no analysis (no shift). ``slope_factors``: the
+    the light the film is balanced for. ``frame_light``: the frame's light
+    (``FRAME_LIGHTS``); None when the roll has no analysis, or ``EXCLUDE``,
+    gives no shift. The shift undoes the frame light's change against the
+    film's own light. ``slope_factors``: the
     roll's measured ECN-2 factors (``measured_factors``), or None for
     ``ECN2_SLOPE_FACTORS``.
     """
@@ -150,12 +162,12 @@ def for_frame(
         raise ValueError("the film type must be c41 or ecn2")
     if balance not in LIGHTS:
         raise ValueError("the film balance must be daylight or tungsten")
-    if frame_light is not None and frame_light not in LIGHTS:
-        raise ValueError("the frame light must be daylight or tungsten")
+    if frame_light is not None and frame_light != EXCLUDE and frame_light not in FRAME_LIGHTS:
+        raise ValueError("the frame light must be daylight, tungsten, flash, overcast or exclude")
     ecn2 = film_type == "ecn2"
     shift = (0.0, 0.0, 0.0)
-    if frame_light is not None and frame_light != balance:
-        shift = DAYLIGHT_ON_TUNGSTEN if frame_light == "daylight" else TUNGSTEN_ON_DAYLIGHT
+    if frame_light in FRAME_LIGHTS:
+        shift = tuple(-v for v in chart_light_change(frame_light, balance))
     return ProcessCorrection(
         film_base=ecn2 or (film_type == "c41" and bool(ecn2_development)),
         factors=(
@@ -340,6 +352,9 @@ def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
 __all__ = [
     "BALANCE_LIGHT",
     "CHART_LIGHTS",
+    "EXCLUDE",
+    "FRAME_LIGHTS",
+    "FRAME_LIGHT_CHANGE",
     "DAYLIGHT_ON_TUNGSTEN",
     "ECN2_SLOPE_FACTORS",
     "SLOPE_FIT_GREEN",

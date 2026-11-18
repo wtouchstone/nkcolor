@@ -192,9 +192,13 @@ def test_the_density_axis_starts_at_the_black_when_scan_and_meter_both_clip_film
 
 def test_the_chart_light_change_is_against_the_films_own_light():
     """User direction (2026-11-09): test charts shot in tungsten, sunlight,
-    flash or overcast. Kodak's 500T layer sensitivities give the changes."""
-    assert pc.chart_light_change("tungsten", "daylight") == pc.TUNGSTEN_ON_DAYLIGHT
-    assert pc.chart_light_change("sunlight", "tungsten") == pc.DAYLIGHT_ON_TUNGSTEN
+    flash or overcast. Kodak's 500T layer sensitivities give the changes.
+    Tungsten gives more red and less blue than the film's daylight."""
+    assert pc.chart_light_change("tungsten", "daylight") == pc.DAYLIGHT_ON_TUNGSTEN
+    assert pc.chart_light_change("tungsten", "daylight")[0] > 0.0 > pc.chart_light_change("tungsten", "daylight")[2]
+    assert pc.chart_light_change("sunlight", "tungsten") == pc.TUNGSTEN_ON_DAYLIGHT
+    # A frame light names the same change
+    assert pc.chart_light_change("daylight", "tungsten") == pc.TUNGSTEN_ON_DAYLIGHT
     assert pc.chart_light_change("tungsten", "tungsten") == (0.0, 0.0, 0.0)
     assert pc.chart_light_change("sunlight", "daylight") == (0.0, 0.0, 0.0)
     flash = pc.chart_light_change("flash", "daylight")
@@ -253,3 +257,20 @@ def test_a_set_black_point_reaches_black():
     nikon = plain.precalibration_model(EditSettings.from_mapping({"cms": False}))
     # Film base, the top input code, renders as dark as Nikon's own black
     assert np.all(np.asarray(model.rendered_tables)[:, -1] <= np.asarray(nikon.rendered_tables)[:, -1].max() + 257)
+
+
+def test_every_frame_light_shift_undoes_its_change():
+    """User direction (2026-11-18): daylight, tungsten, flash, overcast and
+    exclude on each frame. The shift undoes the light's change against the
+    film's own light; an excluded frame gets none."""
+    for balance in pc.LIGHTS:
+        for light in pc.FRAME_LIGHTS:
+            change = pc.chart_light_change(light, balance)
+            shift = pc.for_frame("c41", False, balance, light).shift
+            assert shift == pytest.approx(tuple(-v for v in change))
+        assert pc.for_frame("c41", False, balance, pc.EXCLUDE).shift == (0.0, 0.0, 0.0)
+    # Flash on daylight film: a small move toward red, away from blue
+    flash = pc.for_frame("c41", False, "daylight", "flash").shift
+    assert flash[0] == pytest.approx(0.026) and flash[2] == pytest.approx(-0.045)
+    with pytest.raises(ValueError):
+        pc.for_frame("c41", False, "daylight", "moonlight")
