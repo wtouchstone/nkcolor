@@ -20,6 +20,7 @@ import tifffile
 
 from nkcolor.lazy_sources import LazySources
 from nkcolor.density_bounds import crop_normalized, shared_relative_density_bounds
+from nkcolor.density_curves import unit_curves
 from nkcolor.image import (
     Curve,
     build_pyramid,
@@ -213,12 +214,6 @@ class EditSettings:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
-        raw_curves = data.get("curves", {})
-        if not isinstance(raw_curves, Mapping):
-            raise ValueError("curves must be an object")
-        curves = tuple(
-            normalize_curve(raw_curves.get(name, identity_curve())) for name in CHANNELS
-        )
         matrix = np.asarray(data.get("matrix", np.eye(3)), dtype=np.float32).reshape(3, 3)
         if not np.isfinite(matrix).all():
             raise ValueError("the density matrix must be finite")
@@ -230,6 +225,21 @@ class EditSettings:
                 density_bounds[:, 1] <= density_bounds[:, 0]
             ):
                 raise ValueError("each density bound must have a finite low and high value")
+        raw_curves = data.get("curves", {})
+        # Curves saved in density above film base (2026-11-18) become the
+        # render's 0 to 1 curves over this render's bounds; they win over
+        # "curves", which then only serves older readers.
+        raw_density_curves = data.get("density_curves")
+        if raw_density_curves is not None and density_bounds is not None:
+            if not isinstance(raw_density_curves, Mapping):
+                raise ValueError("density curves must be an object")
+            raw_curves = {**(raw_curves if isinstance(raw_curves, Mapping) else {}),
+                          **unit_curves(raw_density_curves, density_bounds)}
+        if not isinstance(raw_curves, Mapping):
+            raise ValueError("curves must be an object")
+        curves = tuple(
+            normalize_curve(raw_curves.get(name, identity_curve())) for name in CHANNELS
+        )
         raw_analysis_rect = data.get("analysis_rect")
         analysis_rect = None
         if raw_analysis_rect is not None:
