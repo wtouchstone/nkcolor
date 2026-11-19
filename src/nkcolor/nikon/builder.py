@@ -500,13 +500,8 @@ def _adjust_builder_range(
     top: float,
     bottom: float,
     variant: BuilderVariant = SMALL_SCANNER_BUILDER,
-    full_range: bool = False,
 ) -> Tuple[float, float, float]:
-    """Transcribe the output range helper at ``LS5000.md3:0x10010b20``.
-
-    ``full_range`` is not Nikon's: the contrast is the full 1.9, so the
-    bottom of the range reaches black. A pre-calibration black point sets
-    it (``black_densities``)."""
+    """Transcribe the output range helper at ``LS5000.md3:0x10010b20``."""
     width = top - bottom
     if width < 0.6:
         previous_top = top
@@ -521,7 +516,7 @@ def _adjust_builder_range(
         1.9,
         1.9 * variant.range_power_base ** (lower_span + variant.range_power_offset),
     )
-    contrast = 1.9 if full_range else max(candidate, width) if width < 1.9 else 1.9
+    contrast = max(candidate, width) if width < 1.9 else 1.9
     if upper_span < 1.2:
         top += (1.2 - upper_span) * (width / contrast)
     return float(top), float(bottom), float(contrast)
@@ -656,16 +651,8 @@ def derive_builder_parameters(
     mix_source = high_difference if variant.mix_uses_high_difference else channel_end
     channel_mix = np.minimum(1.0, 10.0 ** (-4.0 * (mix_source + 0.23)))
     factor = float(np.min(channel_mix))
-    # A set black point is black: Nikon's rule lowers the contrast when the
-    # frame's thinnest meter pixel sits close to the curve's base, and a
-    # contrast under 1.9 stops short of black. With the roll's film base as
-    # black, the ECN-2 film base correction gave contrast 1.727 and film base
-    # rendered 38/255 (24.5 with the LS-5000 clip) on the Gold 200 Lakehouse
-    # chart frame (user report, 2026-11-18: "THAT IS FILM BASE AND IT IS NOT
-    # BLACK").
     top, bottom, contrast = _adjust_builder_range(
-        factor, lower_span, upper_span, top, bottom, variant,
-        full_range=black_densities is not None,
+        factor, lower_span, upper_span, top, bottom, variant
     )
     if variant.align_high_density_to_bottom:
         high_density = np.array([

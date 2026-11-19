@@ -241,24 +241,6 @@ def test_a_roll_measurement_replaces_the_constant_factors():
     assert pc.for_frame("c41", True, "daylight", None, measured).factors == (1.0, 1.0, 1.0)
 
 
-def test_a_set_black_point_reaches_black():
-    """User report (2026-11-18): with the ECN-2 film base correction the
-    roll film base is each frame's black, yet film base rendered 38/255
-    ("THAT IS FILM BASE AND IT IS NOT BLACK"). Nikon's range rule lowered the
-    contrast to 1.727. A set black point uses the full 1.9, so the film base
-    code maps to black."""
-    base = np.array([5.3, 5.7, 5.6])
-    correction = pc.for_frame("c41", True, "daylight", "daylight")
-    session = NikonEditSession(CAPTURE, roll_conversion=rn.RollConversion(base=base, process=correction))
-    assert session.light_variant().context.roll_black is not None
-    model = session.precalibration_model(EditSettings.from_mapping({"cms": False}))
-    assert model.parameters.contrast == pytest.approx(1.9)
-    plain = NikonEditSession(CAPTURE)
-    nikon = plain.precalibration_model(EditSettings.from_mapping({"cms": False}))
-    # Film base, the top input code, renders as dark as Nikon's own black
-    assert np.all(np.asarray(model.rendered_tables)[:, -1] <= np.asarray(nikon.rendered_tables)[:, -1].max() + 257)
-
-
 def test_every_frame_light_shift_undoes_its_change():
     """User direction (2026-11-18): daylight, tungsten, flash, overcast and
     exclude on each frame. The shift undoes the light's change against the
