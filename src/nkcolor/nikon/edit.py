@@ -61,7 +61,13 @@ from . import roll_negative
 # implementation lives in `custom_recovery.py` now.
 _stable_highlight_samples = stable_highlight_samples
 _robust_highlight_headroom = robust_highlight_headroom
-from .precalibration import PrecalibrationBuilder, PrecalibrationSettings, ShadowRolloff, correct_linear
+from .precalibration import (
+    PrecalibrationBuilder,
+    PrecalibrationModel,
+    PrecalibrationSettings,
+    ShadowRolloff,
+    correct_linear,
+)
 from .profiles import CHANNELS, FS16, MONOCHROME_NEGATIVE, NEGATIVE
 
 #: One read of a scan file from disk at a time (performance trace,
@@ -323,6 +329,29 @@ class LightVariant:
     base_status: str = "roll"
     #: A problem the conversion worked around, shown on the frame; None if none.
     warning: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BrowserRenderModel:
+    """What a browser needs to render scan pixels as ``_render_inversion`` does.
+
+    The per-frame work stays here: Nikon's frame setup (``model``, with the
+    LS-8000 clip, the manual colour balance and the converted meter of the
+    film process correction), the highlight white point. The browser runs
+    the pixel steps: ``source_tables`` on the raw scan, the scan codes at
+    ``model.selected_exposures``, the pre-calibration controls in ``span``
+    with ``rolloff``, then ``model.rendered_tables``, or ``extended`` divided
+    by ``headroom`` when highlight recovery is on (user direction,
+    2026-11-18: "i have the setting to do it on the client. it should do it
+    on the client").
+    """
+
+    model: PrecalibrationModel
+    span: np.ndarray
+    source_tables: Optional[np.ndarray] = None
+    rolloff: Optional[ShadowRolloff] = None
+    extended: Optional[np.ndarray] = None
+    headroom: float = 1.0
 
 
 class NikonEditSession:
@@ -920,6 +949,39 @@ class NikonEditSession:
 
     def _build(self, settings: EditSettings):
         return self.precalibration_model(settings)
+
+    def browser_render_model(
+        self, settings: EditSettings, recovery_bounds=None
+    ) -> BrowserRenderModel:
+        """The frame's model for a browser render (``BrowserRenderModel``).
+
+        ``recovery_bounds`` is the raw-image box the highlight white point is
+        measured in, as for a preview render; it must be given when highlight
+        recovery is on.
+        """
+        model = self._build(settings)
+        variant = self.light_variant()
+        extended = None
+        headroom = 1.0
+        if settings.highlight_recovery:
+            if recovery_bounds is None:
+                raise ValueError("a browser render with highlight recovery needs its bounds")
+            extended = self._extended_gamma_tables(model)
+            headroom = self._cached_highlight_headroom(
+                settings,
+                model.selected_exposures,
+                model.final_reference,
+                extended,
+                recovery_bounds,
+            )
+        return BrowserRenderModel(
+            model=model,
+            span=np.asarray(self.renderer_for(settings).context.span),
+            source_tables=None if variant is None else variant.source_tables,
+            rolloff=model.rolloff if settings.shadow_rolloff else None,
+            extended=extended,
+            headroom=float(headroom),
+        )
 
     def _extended_gamma_tables(self, model) -> np.ndarray:
         """Return the optional recovery tables from the shared Nikon renderer."""
