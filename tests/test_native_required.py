@@ -138,7 +138,7 @@ def test_a_library_of_another_version_does_not_load(monkeypatch, reload_library)
     native_core.reset_for_tests()
     load = native_core.native_load()
     assert load.core is None
-    assert "core version 1, and this server needs version 999" in load.error
+    assert "core version 2, and this server needs version 999" in load.error
 
 
 def test_the_status_reports_the_loaded_library(reload_library):

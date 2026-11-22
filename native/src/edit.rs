@@ -477,7 +477,8 @@ pub unsafe extern "C" fn nkcolor_finish_builder_tables(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_core_version() -> u32 {
-    1
+    // 2: the banding table gained width segments (2026-11-21).
+    2
 }
 
 #[cfg(test)]

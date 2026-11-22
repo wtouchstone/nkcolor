@@ -56,6 +56,20 @@ def test_banding_matches_python_to_the_bit(channels, native, monkeypatch):
     assert measured.counts.any()
 
 
+def test_banding_grid_matches_python_to_the_bit(native, monkeypatch):
+    """Bands, width segments and a cell with no samples (2026-11-21)."""
+    image = _banded_scan(height=900, width=2232)
+    image[:300, 1674:] = 65535  # the top right cell has no samples
+    measured = banding_frame.measure(image, bands=3, segments=4)
+    corrected = banding_frame.apply(image, measured)
+    _python(monkeypatch, banding_frame)
+    reference = banding_frame.measure(image, bands=3, segments=4)
+    assert not reference.counts[:, 0, 3].any()
+    assert np.array_equal(measured.table, reference.table)
+    assert np.array_equal(measured.counts, reference.counts)
+    assert np.array_equal(corrected, banding_frame.apply(image, reference))
+
+
 def test_banding_corrects_in_place(native):
     image = _banded_scan()
     measured = banding_frame.measure(image)

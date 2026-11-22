@@ -33,7 +33,8 @@ unsafe fn frames<'a>(values: *const f64, counts: &[usize], width: usize) -> Vec<
 ///
 /// `pixels` addresses `height` rows of `row_stride` samples, each pixel
 /// `pixel_stride` samples with red, green and blue first. `table` holds
-/// 3 * bands * 36 * 18 values and `counts` 3 * bands * 18, both zeroed.
+/// 3 * bands * segments * 36 * 18 values and `counts` 3 * bands * segments
+/// * 18, both zeroed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nkcolor_banding_measure(
     pixels: *const u16,
@@ -42,19 +43,21 @@ pub unsafe extern "C" fn nkcolor_banding_measure(
     row_stride: usize,
     pixel_stride: usize,
     bands: usize,
+    segments: usize,
     table: *mut f64,
     counts: *mut i64,
 ) -> i32 {
     if pixels.is_null() || table.is_null() || counts.is_null() {
         return INVALID_POINTER;
     }
-    if height == 0 || width <= 2 * banding::PERIOD || bands == 0 || pixel_stride < 3 {
+    if height == 0 || width <= 2 * banding::PERIOD || bands == 0 || segments == 0 || pixel_stride < 3 {
         return INVALID_ARGUMENT;
     }
     let scan = banding::Scan { pixels, height, width, row_stride, pixel_stride };
-    let table = unsafe { slice::from_raw_parts_mut(table, 3 * bands * banding::PERIOD * banding::LEVELS) };
-    let counts = unsafe { slice::from_raw_parts_mut(counts, 3 * bands * banding::LEVELS) };
-    banding::measure(scan, bands, table, counts);
+    let cells = bands * segments;
+    let table = unsafe { slice::from_raw_parts_mut(table, 3 * cells * banding::PERIOD * banding::LEVELS) };
+    let counts = unsafe { slice::from_raw_parts_mut(counts, 3 * cells * banding::LEVELS) };
+    banding::measure(scan, bands, segments, table, counts);
     0
 }
 
@@ -75,12 +78,15 @@ pub unsafe extern "C" fn nkcolor_banding_apply(
     output_row_stride: usize,
     output_pixel_stride: usize,
     bands: usize,
+    segments: usize,
     table: *const f64,
 ) -> i32 {
     if pixels.is_null() || output.is_null() || table.is_null() {
         return INVALID_POINTER;
     }
-    if height == 0 || width <= 2 * banding::PERIOD || bands == 0 || pixel_stride < 3 || output_pixel_stride < 3 {
+    if height == 0 || width <= 2 * banding::PERIOD || bands == 0 || segments == 0 || pixel_stride < 3
+        || output_pixel_stride < 3
+    {
         return INVALID_ARGUMENT;
     }
     let scan = banding::Scan { pixels, height, width, row_stride, pixel_stride };
@@ -89,8 +95,8 @@ pub unsafe extern "C" fn nkcolor_banding_apply(
         row_stride: output_row_stride,
         pixel_stride: output_pixel_stride,
     };
-    let table = unsafe { slice::from_raw_parts(table, 3 * bands * banding::PERIOD * banding::LEVELS) };
-    banding::apply(scan, output, bands, table);
+    let table = unsafe { slice::from_raw_parts(table, 3 * bands * segments * banding::PERIOD * banding::LEVELS) };
+    banding::apply(scan, output, bands, segments, table);
     0
 }
 

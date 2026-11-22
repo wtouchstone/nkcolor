@@ -36,7 +36,7 @@ import numpy as np
 
 
 #: Core functions version that this bridge needs.
-CORE_VERSION = 1
+CORE_VERSION = 2
 #: Nikon CMS functions version that this bridge needs.
 CMS_VERSION = 1
 #: Set to a non-empty value in a test run to use the Python references when
@@ -480,9 +480,9 @@ class NativeCore:
         i64 = ctypes.POINTER(ctypes.c_int64)
         signatures = {
             "nkcolor_banding_measure": (
-                _U16_POINTER, size, size, size, size, size, _F64_POINTER, i64),
+                _U16_POINTER, size, size, size, size, size, size, _F64_POINTER, i64),
             "nkcolor_banding_apply": (
-                _U16_POINTER, size, size, size, size, _U16_POINTER, size, size, size,
+                _U16_POINTER, size, size, size, size, _U16_POINTER, size, size, size, size,
                 _F64_POINTER),
             "nkcolor_roll_light": (
                 _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER, u8, _F64_POINTER),
@@ -562,13 +562,13 @@ class NativeCore:
         values = np.ascontiguousarray(np.concatenate(arrays) if arrays else np.zeros((0, width)))
         return values, counts
 
-    def banding_measure(self, image: np.ndarray, bands: int, levels: int, period: int):
+    def banding_measure(self, image: np.ndarray, bands: int, segments: int, levels: int, period: int):
         view, row_stride, pixel_stride = self._scan_view(image)
-        table = np.zeros((3, bands, period, levels), dtype=np.float64)
-        counts = np.zeros((3, bands, levels), dtype=np.int64)
+        table = np.zeros((3, bands, segments, period, levels), dtype=np.float64)
+        counts = np.zeros((3, bands, segments, levels), dtype=np.int64)
         status = self.library.nkcolor_banding_measure(
             self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
-            bands, table.ctypes.data_as(_F64_POINTER),
+            bands, segments, table.ctypes.data_as(_F64_POINTER),
             counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
         )
         if status:
@@ -590,7 +590,7 @@ class NativeCore:
         status = self.library.nkcolor_banding_apply(
             self._u16_pointer(view), view.shape[0], view.shape[1], row_stride, pixel_stride,
             self._u16_pointer(target), target.strides[0] // 2, target.strides[1] // 2,
-            lookup.shape[1], lookup.ctypes.data_as(_F64_POINTER),
+            lookup.shape[1], lookup.shape[2], lookup.ctypes.data_as(_F64_POINTER),
         )
         if status:
             raise RuntimeError(f"native banding correction failed with status {status}")
