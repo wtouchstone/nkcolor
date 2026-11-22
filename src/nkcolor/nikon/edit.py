@@ -590,9 +590,14 @@ class NikonEditSession:
         self._full_source = source
         self.full_source_shape = tuple(source.shape)
 
-    def release_full_source(self) -> None:
-        """Release full scan pixels after reusable preview sources exist."""
-        if self._raw_transform is not None:
+    def release_full_source(self, *, transformed: bool = False) -> None:
+        """Release full scan pixels after reusable preview sources exist.
+
+        A session with a raw transform keeps them unless ``transformed``:
+        its previews are saved, so the next full-detail step reads and
+        corrects the scan again (2026-11-21).
+        """
+        if self._raw_transform is not None and not transformed:
             return
         self._full_source = None
         self._full_infrared = None
