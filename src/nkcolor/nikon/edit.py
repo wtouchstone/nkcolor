@@ -74,6 +74,8 @@ from .profiles import CHANNELS, FS16, MONOCHROME_NEGATIVE, NEGATIVE
 #: 2026-11-05): several thumbnails read different scans at once and the
 #: disk moved between the files. A file already in memory reads at once.
 _DISK_READS = trace_hooks.TracedLock("scan-disk-reads")
+#: The same lock for other readers of the scan file (the Raw negative view)
+DISK_READS = _DISK_READS
 #: The highlight headroom reads one grid of about this many full scan pixels,
 #: over the whole frame; a crop takes its part of the grid.
 HEADROOM_PIXELS = 2_000_000
@@ -403,6 +405,9 @@ class NikonEditSession:
         # correction. A session with one keeps its full pixels (see
         # release_full_source) because they cost a full correction to rebuild.
         self._raw_transform = raw_transform
+        # The stored scan at the editor size, kept when a full read had the
+        # stored pixels in memory anyway (``raw_preview``)
+        self._raw_preview: Optional[np.ndarray] = None
         self.source_revision = str(source_revision)
         self.scanner_model = str(
             self.bundle.manifest.get("scanner", {}).get("model") or ""
@@ -581,9 +586,39 @@ class NikonEditSession:
             if self._raw_transform is None:
                 return rgb if self._source_transform is None else self._source_transform(rgb)
         if self._raw_transform is not None:
+            if self._raw_preview is None:
+                self._keep_raw_preview(np.asarray(rgb))
             rgb = self._raw_transform(np.asarray(rgb))
         rgb = to_nikon_exposures(rgb, self.bundle.manifest)
         return rgb if self._source_transform is None else self._source_transform(rgb)
+
+    def editor_shape(self) -> Optional[Tuple[int, ...]]:
+        """The editor source's shape, without reading its pixels."""
+        sources = getattr(self, "sources", None)
+        if isinstance(sources, LazySources):
+            return tuple(sources.shape("editor")) if "editor" in sources else None
+        if isinstance(sources, Mapping) and "editor" in sources:
+            return tuple(np.asarray(sources["editor"]).shape)
+        return None
+
+    def _keep_raw_preview(self, rgb: np.ndarray) -> None:
+        """Keep the stored scan, in memory now, at the editor size. The Raw
+        negative view then needs no second read of the scan file (user
+        report, 2026-11-23: 40-48 s on the Windows server)."""
+        shape = self.editor_shape()
+        if shape is None or rgb.ndim != 3:
+            return
+        self._raw_preview = native_codecs.resize_area(
+            np.ascontiguousarray(rgb[..., :3]), (int(shape[1]), int(shape[0]))
+        )
+
+    def raw_preview(self) -> Optional[np.ndarray]:
+        """The stored scan at the editor size, when a full read kept it."""
+        preview = self._raw_preview
+        shape = self.editor_shape()
+        if preview is None or shape is None or tuple(preview.shape[:2]) != tuple(shape[:2]):
+            return None
+        return preview
 
     @full_source.setter
     def full_source(self, source: np.ndarray) -> None:
