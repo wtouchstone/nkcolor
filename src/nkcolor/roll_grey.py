@@ -512,7 +512,7 @@ CURVE_POINTS = 9
 
 
 def neutralizing_curves(
-    scale, low: Sequence[float], high: Sequence[float], target=None, goal=None,
+    scale, low: Sequence[float], high: Sequence[float], target=None, goal=None, knots=None,
 ) -> Mapping[str, list]:
     """Pre-calibration curve points that make the grey scale neutral.
 
@@ -533,6 +533,9 @@ def neutralizing_curves(
     straight to the first measured point (user report, 2026-11-07: purple-blue
     shadows; the curves moved film base by red +0.028 and blue -0.039). Past
     the top of the measured range it follows the slope of the top part.
+    ``knots``, a (3, k) array of input densities (the picked greys, user
+    direction 2026-11-23), adds a curve point at each, so the curve passes
+    each picked grey exactly.
     """
     low = np.asarray(low, dtype=np.float64).reshape(3)
     high = np.asarray(high, dtype=np.float64).reshape(3)
@@ -559,6 +562,10 @@ def neutralizing_curves(
         # The channel's output density is the goal: low + y * span = goal.
         ny = (y - low[channel]) / span[channel]
         samples = np.linspace(nx[0], nx[-1], CURVE_POINTS)
+        if knots is not None:
+            extra = (np.asarray(knots, dtype=np.float64).reshape(3, -1)[channel] - low[channel]) / span[channel]
+            extra = extra[(extra > nx[0]) & (extra < nx[-1])]
+            samples = np.union1d(samples, extra)
         values = np.interp(samples, nx, ny)
         tail = max(1, len(nx) // 4)
         end_slope = (ny[-1] - ny[-1 - tail]) / max(nx[-1] - nx[-1 - tail], 1e-9)

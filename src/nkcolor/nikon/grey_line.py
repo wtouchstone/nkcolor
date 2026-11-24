@@ -33,6 +33,18 @@ roll's frames wrote the density curves.
 - Elsewhere the curve is extended: from film base straight to the first
   measured point, and past the last one at the slope of its top part.
 
+- Picked greys (user direction, 2026-11-23: "treat grey points as an input
+  to neutralization ... in the case of multiple greys nearby, we take an
+  average"): spots the user marks as grey on the roll's frames, read in
+  their frame's light. Picks closer than ``PICK_MERGE`` in green are one
+  grey, their mean (``average_picks``). Each grey moves the roll's path to
+  pass through it; between greys (and the chart's ends) the move changes in
+  a straight line, below the lowest it falls to 0 at film base, above the
+  highest it stays. A grey inside the chart's range does not count: the
+  chart decides there. A grey past the roll path's ends extends the path
+  to it. Without roll frames the path runs straight from film base through
+  the greys.
+
 ``neutral_points`` reports which green range each input decides, so the
 curve display can show it (user direction, 2026-11-18).
 
@@ -62,7 +74,11 @@ MAX_DEGREE = 3
 CHART_SAMPLES = 24
 CHANNELS = ("red", "green", "blue")
 #: The inputs a stretch of the curve can come from.
-SOURCES = ("charts", "roll")
+SOURCES = ("charts", "greys", "roll")
+#: Picked greys closer than this in green are one grey (their mean).
+PICK_MERGE = 0.05
+#: The green range a picked grey decides, on each side of it.
+PICK_HALF_RANGE = 0.03
 
 
 @dataclass(frozen=True)
@@ -250,22 +266,69 @@ def _meeting_input(path: GreyPath, channel: int, goal: float, light_goal) -> flo
     return float(path.measured(channel, meet))
 
 
+def average_picks(picks, merge: float = PICK_MERGE) -> np.ndarray:
+    """Picked greys (density above film base, (R, G, B) each), with picks
+    closer than ``merge`` in green to the first of their group replaced by
+    their mean, rising in green. Picks at or below film base in green are
+    dropped."""
+    points = np.asarray(picks, dtype=np.float64).reshape(-1, 3)
+    points = points[np.isfinite(points).all(axis=1) & (points[:, 1] > 0.0)]
+    if not len(points):
+        return points
+    points = points[np.argsort(points[:, 1], kind="stable")]
+    groups, current = [], [points[0]]
+    for point in points[1:]:
+        if point[1] - current[0][1] < merge:
+            current.append(point)
+        else:
+            groups.append(current)
+            current = [point]
+    groups.append(current)
+    return np.array([np.mean(group, axis=0) for group in groups])
+
+
+def _without(ranges, cuts):
+    """The green ranges with the ``cuts`` ranges taken out."""
+    result = []
+    for low, high in ranges:
+        parts = [(low, high)]
+        for cut_low, cut_high in cuts:
+            next_parts = []
+            for a, b in parts:
+                if cut_high <= a or cut_low >= b:
+                    next_parts.append((a, b))
+                    continue
+                if cut_low > a:
+                    next_parts.append((a, cut_low))
+                if cut_high < b:
+                    next_parts.append((cut_high, b))
+            parts = next_parts
+        result.extend((a, b) for a, b in parts if b > a)
+    return result
+
+
 def neutral_points(master, templates, line_base, *, population=None, chart: Optional[GreyPath] = None,
-                   light=None) -> dict:
+                   light=None, picks=None) -> dict:
     """The roll's one grey path and where each grey must leave.
 
     ``population`` is the roll's near-neutral grey scale from the checked
     frames (``roll_grey.GreyScale``), or None. ``chart`` is the test chart
-    grey path, or None. ``light`` is the charts' light change against the
+    grey path, or None. ``picks`` are the user's picked greys, (R, G, B)
+    density above film base each, read in their frame's light, or None. ``light`` is the charts' light change against the
     film's own light (``process_correction.chart_light_change``). All
     densities are above film base, in the pre-calibration density domain.
 
     Returns ``green``, ``red``, ``blue``: the measured path, rising in green;
     ``goal``: each channel's density on Nikon's grey line, (3, n); and
     ``ranges``: the green range each input decides, as {"source", "green":
-    [low, high]}. Outside the ranges the curve is extended.
+    [low, high]}; ``greys``: the picked greys that count, (3, k). Outside
+    the ranges the curve is extended.
     """
-    if population is None and chart is None:
+    greys = average_picks(picks) if picks is not None else np.zeros((0, 3))
+    if chart is not None and len(greys):
+        # The chart decides inside its range
+        greys = greys[(greys[:, 1] < chart.black) | (greys[:, 1] > chart.white)]
+    if population is None and chart is None and not len(greys):
         raise ValueError("select what to neutralize from")
     gains = np.zeros(3) if light is None else np.asarray(light, dtype=np.float64).reshape(3)
 
@@ -281,38 +344,107 @@ def neutral_points(master, templates, line_base, *, population=None, chart: Opti
         measured = np.stack([chart.measured(c, green) for c in range(3)])
         parts.append((green, measured, lit(green)))
         ranges.append({"source": "charts", "green": [float(chart.black), float(chart.white)]})
-    if population is not None:
+    pseudo = population is None
+    if pseudo and len(greys):
+        # No roll frames: straight from film base through the greys (and the
+        # chart's ends), so each grey is met exactly
+        knots = [(0.0, np.zeros(3))] + [(float(g[1]), g) for g in greys]
+        if chart is not None:
+            knots += [(float(e), np.array([chart.measured(c, e) for c in range(3)]))
+                      for e in (chart.black, chart.white)]
+        knots.sort(key=lambda item: item[0])
+        kg = np.array([k[0] for k in knots])
+        km = np.stack([k[1] for k in knots], axis=1)
+        pg = np.union1d(np.linspace(0.0, float(kg.max()), CHART_SAMPLES * 2), kg)
+        pm = np.stack([np.interp(pg, kg, km[c]) for c in range(3)])
+    elif population is not None:
         pg = np.asarray(population.green, dtype=np.float64)
         pm = np.stack([np.asarray(getattr(population, name), dtype=np.float64) for name in CHANNELS])
-        if chart is None:
-            parts.append((pg, pm, own(pg)))
-            ranges.append({"source": "roll", "green": [float(pg.min()), float(pg.max())]})
-        else:
-            for side, keep in (("below", pg < chart.black), ("above", pg > chart.white)):
-                if not keep.any():
+    if population is not None or len(greys):
+        # Anchors: green and each channel's move of the roll path there
+        anchors = [(0.0, np.zeros(3))]
+        for grey in greys:
+            g = float(grey[1])
+            if not pseudo and not (pg.min() <= g <= pg.max()):
+                # Past the path's ends the path runs straight to the grey (below)
+                continue
+            anchors.append((g, np.array([grey[c] - float(np.interp(g, pg, pm[c])) for c in range(3)])))
+        if chart is not None:
+            for edge, outside in ((chart.black, pg < chart.black), (chart.white, pg > chart.white)):
+                # The roll path meets the chart at each end it reaches past
+                if not outside.any() and not pseudo:
                     continue
-                edge = chart.black if side == "below" else chart.white
-                if side == "below" and not (pg <= edge).any():
-                    continue
-                if side == "above" and not (pg >= edge).any():
-                    continue
-                g = pg[keep]
-                goal = own(g)
-                moved = np.empty((3, g.size))
                 edge_goal = own(np.array([edge]))
+                shift = np.zeros(3)
                 for c in range(3):
                     target = _meeting_input(chart, c, float(edge_goal[c, 0]),
                                             lambda green, c=c: lit(green)[c])
-                    shift = target - float(np.interp(edge, pg, pm[c]))
-                    # Below the chart the shift falls to 0 at film base, so film base stays put
-                    moved[c] = pm[c][keep] + (shift * g / edge if side == "below" else shift)
-                parts.append((g, moved, goal))
-                low, high = (float(g.min()), float(edge)) if side == "below" else (float(edge), float(g.max()))
+                    shift[c] = target - float(np.interp(edge, pg, pm[c]))
+                anchors.append((float(edge), shift))
+        anchors.sort(key=lambda item: item[0])
+        ag = np.array([a[0] for a in anchors])
+        am = np.stack([a[1] for a in anchors], axis=1)
+        # Each grey is a sample of the path, so the path passes through it
+        inner = greys[(greys[:, 1] > pg.min()) & (greys[:, 1] < pg.max()), 1] if len(greys) else np.zeros(0)
+        if inner.size:
+            grid = np.union1d(pg, inner)
+            pm = np.stack([np.interp(grid, pg, pm[c]) for c in range(3)])
+            pg = grid
+        keep = np.ones(pg.size, dtype=bool) if chart is None else (pg < chart.black) | (pg > chart.white)
+        if keep.any():
+            g = pg[keep]
+            # Straight between anchors, held past the last one; the first anchor is film base
+            moved = np.stack([pm[c][keep] + np.interp(g, ag, am[c]) for c in range(3)])
+            parts.append((g, moved, own(g)))
+        # A grey past the roll path's ends extends the path to it: the line
+        # covers the densest greys and is not extended by a guess there
+        # (user direction, 2026-11-21)
+        if len(greys) and not pseudo:
+            beyond = greys[(greys[:, 1] > pg.max()) | (greys[:, 1] < pg.min())]
+            if len(beyond):
+                parts.append((beyond[:, 1], beyond.T.copy(), own(beyond[:, 1])))
+        grey_ranges = [(max(0.0, float(g[1]) - PICK_HALF_RANGE), float(g[1]) + PICK_HALF_RANGE) for g in greys]
+        if chart is not None:
+            grey_ranges = _without(grey_ranges, [(float(chart.black), float(chart.white))])
+        if not pseudo:
+            roll_ranges = []
+            if chart is None:
+                roll_ranges.append((float(pg.min()), float(pg.max())))
+            else:
+                if (pg < chart.black).any() and (pg <= chart.black).any():
+                    roll_ranges.append((float(pg[pg < chart.black].min()), float(chart.black)))
+                if (pg > chart.white).any() and (pg >= chart.white).any():
+                    roll_ranges.append((float(chart.white), float(pg[pg > chart.white].max())))
+            for low, high in _without(roll_ranges, grey_ranges):
                 ranges.append({"source": "roll", "green": [low, high]})
+        for low, high in grey_ranges:
+            ranges.append({"source": "greys", "green": [low, high]})
     green = np.concatenate([p[0] for p in parts])
+    measured = np.concatenate([p[1] for p in parts], axis=1)
+    goal = np.concatenate([p[2] for p in parts], axis=1)
+    if len(greys):
+        # A picked grey overrides the roll's path: a roll sample that would
+        # make a channel fall through a grey (denser in red or blue below it,
+        # thinner above it) goes, so each channel's curve can pass the grey
+        # (the curves rise in each channel)
+        is_grey = np.zeros(green.size, dtype=bool)
+        for grey in greys:
+            is_grey |= np.all(np.isclose(np.vstack([green, measured[0], measured[2]]).T,
+                                         [grey[1], grey[0], grey[2]], atol=1e-12), axis=1)
+        is_chart = np.zeros(green.size, dtype=bool)
+        if chart is not None:
+            is_chart = (green >= chart.black) & (green <= chart.white)
+        drop = np.zeros(green.size, dtype=bool)
+        for grey in greys:
+            below = green < grey[1]
+            above = green > grey[1]
+            for c in (0, 2):
+                drop |= below & (measured[c] > grey[c]) | above & (measured[c] < grey[c])
+        keep = ~drop | is_grey | is_chart
+        green, measured, goal = green[keep], measured[:, keep], goal[:, keep]
     order = np.argsort(green, kind="stable")
-    measured = np.concatenate([p[1] for p in parts], axis=1)[:, order]
-    goal = np.concatenate([p[2] for p in parts], axis=1)[:, order]
+    measured = measured[:, order]
+    goal = goal[:, order]
     green = green[order]
     ranges.sort(key=lambda item: item["green"][0])
     return {
@@ -321,9 +453,12 @@ def neutral_points(master, templates, line_base, *, population=None, chart: Opti
         "blue": measured[2],
         "goal": goal,
         "ranges": ranges,
+        # The averaged picked greys that count, (3, k): curve points go there
+        "greys": greys.T.copy(),
     }
 
 
 __all__ = [
-    "CHANNELS", "GreyPath", "NikonCurves", "SOURCES", "fit_path", "line_above_base", "neutral_points",
+    "CHANNELS", "GreyPath", "NikonCurves", "PICK_HALF_RANGE", "PICK_MERGE", "SOURCES", "average_picks",
+    "fit_path", "line_above_base", "neutral_points",
 ]

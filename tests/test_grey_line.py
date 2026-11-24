@@ -240,3 +240,66 @@ def test_the_roll_conversion_no_longer_carries_a_grey_line():
     import hashlib, json
     packed = json.dumps({"base": [1.0, 1.1, 1.2], "factors": None}, sort_keys=True).encode()
     assert conversion.fingerprint() == hashlib.sha256(packed).hexdigest()[:16]
+
+
+# Picked greys (user direction, 2026-11-23: "treat grey points as an input to
+# neutralization ... in the case of multiple greys nearby, we take an average")
+
+def test_nearby_picks_are_one_grey_their_mean():
+    picks = [[0.9, 1.00, 1.05], [0.92, 1.03, 1.07], [0.5, 0.6, 0.62], [0.1, -0.01, 0.0]]
+    greys = grey_line.average_picks(picks)
+    assert np.allclose(greys, [[0.5, 0.6, 0.62], [0.91, 1.015, 1.06]])
+
+
+def test_a_picked_grey_moves_the_roll_path_through_it():
+    scale = _Scale()
+    green = np.asarray(scale.green)
+    g = float(green[len(green) * 2 // 3])
+    pick = [float(np.interp(g, green, scale.red)) + 0.05, g, float(np.interp(g, green, scale.blue)) - 0.04]
+    points = grey_line.neutral_points(MASTER, TEMPLATES, BASE, population=scale, picks=[pick])
+    assert np.interp(g, points["green"], points["red"]) == pytest.approx(pick[0], abs=1e-9)
+    assert np.interp(g, points["green"], points["blue"]) == pytest.approx(pick[2], abs=1e-9)
+    # Below the grey the move falls to 0 at film base; above it, it stays
+    low = float(green[1])
+    assert np.interp(low, points["green"], points["red"]) == pytest.approx(
+        float(np.interp(low, green, scale.red)) + 0.05 * low / g, abs=1e-9)
+    assert np.interp(green[-1], points["green"], points["red"]) == pytest.approx(scale.red[-1] + 0.05, abs=1e-9)
+    assert [r["source"] for r in points["ranges"]] == ["roll", "greys", "roll"]
+    assert points["ranges"][1]["green"] == [pytest.approx(g - grey_line.PICK_HALF_RANGE),
+                                            pytest.approx(g + grey_line.PICK_HALF_RANGE)]
+
+
+def test_a_grey_inside_the_chart_does_not_count_and_one_past_it_does():
+    path = grey_line.fit_path(_cross_processed())
+    scale = _Scale()
+    plain = grey_line.neutral_points(MASTER, TEMPLATES, BASE, population=scale, chart=path)
+    inside = grey_line.neutral_points(MASTER, TEMPLATES, BASE, population=scale, chart=path,
+                                      picks=[[1.0, 1.1, 1.2]])
+    assert np.allclose(plain["red"], inside["red"]) and plain["ranges"] == inside["ranges"]
+    top = float(scale.green[-1])
+    if top > path.white + 0.1:
+        g = (path.white + top) / 2
+        pick = [float(np.interp(g, plain["green"], plain["red"])) + 0.03, g,
+                float(np.interp(g, plain["green"], plain["blue"]))]
+        past = grey_line.neutral_points(MASTER, TEMPLATES, BASE, population=scale, chart=path, picks=[pick])
+        assert np.interp(g, past["green"], past["red"]) == pytest.approx(pick[0], abs=1e-9)
+        assert "greys" in [r["source"] for r in past["ranges"]]
+
+
+def test_greys_alone_run_straight_from_film_base_through_each_grey():
+    picks = [[0.35, 0.4, 0.45], [0.9, 1.0, 1.1]]
+    points = grey_line.neutral_points(MASTER, TEMPLATES, BASE, picks=picks)
+    for pick in picks:
+        assert np.interp(pick[1], points["green"], points["red"]) == pytest.approx(pick[0], abs=1e-9)
+        assert np.interp(pick[1], points["green"], points["blue"]) == pytest.approx(pick[2], abs=1e-9)
+    assert np.interp(0.2, points["green"], points["red"]) == pytest.approx(0.35 * 0.2 / 0.4, abs=1e-9)
+    assert [r["source"] for r in points["ranges"]] == ["greys", "greys"]
+
+
+def test_a_grey_past_the_roll_paths_end_extends_the_path_to_it():
+    scale = _Scale(high=1.0)
+    pick = [0.95, 1.2, 1.15]
+    points = grey_line.neutral_points(MASTER, TEMPLATES, BASE, population=scale, picks=[pick])
+    assert points["green"][-1] == pytest.approx(1.2)
+    assert points["red"][-1] == pytest.approx(0.95) and points["blue"][-1] == pytest.approx(1.15)
+    assert points["ranges"][-1]["source"] == "greys"
