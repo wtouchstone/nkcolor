@@ -58,3 +58,33 @@ def test_a_point_on_a_bound_gives_no_second_end_point():
     unit = to_unit(density, np.float32(-0.0383309275), np.float32(2.2362771034))
     xs = [x for x, _y in unit]
     assert xs[0] == 0.0 and xs[-1] == 1.0 and all(b > a for a, b in zip(xs, xs[1:]))
+
+
+# Curves past the top of the axis (user direction, 2026-11-23: curves
+# "maxing out the y axis before the x axis ends" clipped 014's clouds)
+
+def test_the_range_grows_to_hold_the_curves_highest_output():
+    from nkcolor import density_curves as dc
+    bounds = np.array([[-0.05, 1.2]] * 3)
+    curves = {"red": [[-0.05, -0.05], [0.0, 0.0], [1.2, 1.3]], "green": [[-0.05, -0.05], [1.2, 1.2]],
+              "blue": [[-0.05, -0.05], [0.0, 0.0], [0.8, 0.95], [1.2, 1.55]]}
+    room = dc.room_for_curves(bounds, curves)
+    assert np.allclose(room[:, 0], -0.05) and np.allclose(room[:, 1], 1.55)
+    # Over the new range no channel reaches the top before the measured top
+    for name in ("red", "blue"):
+        unit = np.asarray(dc.to_unit(curves[name], room[0, 0], room[0, 1]))
+        top = (1.2 + 0.05) / 1.6
+        inside = unit[unit[:, 0] < top - 1e-9]
+        assert np.all(inside[:, 1] < 1.0)
+    # Curves inside the range leave it as it is
+    assert np.allclose(dc.room_for_curves(bounds, {"green": curves["green"]}), bounds)
+
+
+def test_unclipped_neutralizing_curves_keep_outputs_above_one():
+    from nkcolor import roll_grey
+    scale = {"green": [0.1, 0.5, 1.0], "red": [0.1, 0.5, 1.0], "blue": [0.1, 0.5, 1.0]}
+    goal = np.array([[0.1, 0.5, 1.0], [0.1, 0.5, 1.0], [0.1, 0.7, 1.6]])
+    clipped = roll_grey.neutralizing_curves(scale, np.zeros(3), np.ones(3), goal=goal)
+    kept = roll_grey.neutralizing_curves(scale, np.zeros(3), np.ones(3), goal=goal, clip=False)
+    assert max(p[1] for p in clipped["blue"]) == 1.0
+    assert kept["blue"][-1][1] > 1.5

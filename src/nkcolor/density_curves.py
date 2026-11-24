@@ -127,4 +127,43 @@ def density_curves(curves: Mapping[str, object], bounds) -> dict:
     }
 
 
-__all__ = ("CHANNELS", "density_curves", "to_density", "to_unit", "unit_curves")
+def value_at(points: Iterable[Sequence[float]], density: float) -> float:
+    """One density curve's output at ``density`` (both in density above
+    base): the monotone cubic between its points, a straight line at the
+    end slope past them, with no clip."""
+    values = np.asarray([(float(p[0]), float(p[1])) for p in points], dtype=np.float64)
+    if values.ndim != 2 or len(values) < 2:
+        raise ValueError("a density curve needs at least two points")
+    x, y = values[:, 0], values[:, 1]
+    if np.any(np.diff(x) <= 0.0):
+        raise ValueError("density curve input positions must increase")
+    return _value_at(x, y, _slopes(x, y), float(density))
+
+
+def room_for_curves(bounds, density_curves: Mapping[str, object]) -> np.ndarray:
+    """The density bounds with their top raised to the curves' highest
+    output at the top of the measured range (user direction, 2026-11-23:
+    curves "maxing out the y axis before the x axis ends" clipped 014's
+    clouds). ``bounds`` are the measured bounds (3 by 2, one range for all
+    channels); every channel gets the same new top, so the bounds stay one
+    shared range. A curve whose output passes the top would be clipped
+    there by the render (``to_unit``)."""
+    bounds = np.asarray(bounds, dtype=np.float64).reshape(3, 2).copy()
+    top = float(np.max(bounds[:, 1]))
+    for c, name in enumerate(CHANNELS):
+        points = density_curves.get(name) if isinstance(density_curves, Mapping) else None
+        if not points:
+            continue
+        try:
+            output = value_at(points, float(bounds[c, 1]))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(output):
+            top = max(top, output)
+    bounds[:, 1] = np.maximum(bounds[:, 1], top)
+    return bounds
+
+
+__all__ = (
+    "CHANNELS", "density_curves", "room_for_curves", "to_density", "to_unit", "unit_curves", "value_at",
+)

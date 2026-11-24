@@ -512,7 +512,7 @@ CURVE_POINTS = 9
 
 
 def neutralizing_curves(
-    scale, low: Sequence[float], high: Sequence[float], target=None, goal=None, knots=None,
+    scale, low: Sequence[float], high: Sequence[float], target=None, goal=None, knots=None, clip=True,
 ) -> Mapping[str, list]:
     """Pre-calibration curve points that make the grey scale neutral.
 
@@ -535,7 +535,10 @@ def neutralizing_curves(
     the top of the measured range it follows the slope of the top part.
     ``knots``, a (3, k) array of input densities (the picked greys, user
     direction 2026-11-23), adds a curve point at each, so the curve passes
-    each picked grey exactly.
+    each picked grey exactly. With ``clip`` False, outputs above 1 stay
+    (2026-11-23: a curve clipped at the top of its axis flattened 014's
+    clouds); the caller gives the render room for them
+    (``density_curves.room_for_curves``).
     """
     low = np.asarray(low, dtype=np.float64).reshape(3)
     high = np.asarray(high, dtype=np.float64).reshape(3)
@@ -575,7 +578,7 @@ def neutralizing_curves(
         points.append((1.0, values[-1] + (1.0 - samples[-1]) * end_slope))
         result = []
         for a, b in points:
-            b = float(np.clip(b, 0.0, 1.0))
+            b = float(np.clip(b, 0.0, 1.0)) if clip else float(max(b, 0.0))
             if result and (a <= result[-1][0]):
                 continue
             if result:
