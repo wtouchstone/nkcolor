@@ -1609,16 +1609,25 @@ class NikonEditSession:
             payload[name] = (visible / visible.max() if visible.max() else visible).tolist()
         return payload
 
-    def density_at(self, x: float, y: float, density_bounds) -> list[float]:
-        """Return one editor-preview pixel on the shared density axis."""
+    def density_at(self, x: float, y: float, density_bounds, radius: int = 0) -> list[float]:
+        """Return one editor-preview pixel on the shared density axis.
+
+        The density is read after the frame's roll conversion (its light and
+        film process correction), where the pre-calibration curves act.
+        ``radius`` > 0 gives the median density of the square of
+        ``2 * radius + 1`` pixels around the point, per channel (the grey
+        dropper, 2026-11-23: one pixel carries grain).
+        """
         source = self.sources["editor"]
         height, width = source.shape[:2]
         column = min(width - 1, max(0, int(float(x) * width)))
         row = min(height - 1, max(0, int(float(y) * height)))
         tables, reference = self.density_view()
-        pixel = self._density_source(source[row : row + 1, column : column + 1], tables)[0, 0]
-        linear = pixel.astype(np.float32) / FS16
-        density = -np.log10(np.clip(linear, 1.0 / self.native_max, 1.0))
+        size = max(0, int(radius))
+        patch = source[max(0, row - size) : row + size + 1, max(0, column - size) : column + size + 1]
+        pixels = self._density_source(np.ascontiguousarray(patch), tables).reshape(-1, patch.shape[-1])[:, :3]
+        linear = pixels.astype(np.float32) / FS16
+        density = np.median(-np.log10(np.clip(linear, 1.0 / self.native_max, 1.0)), axis=0)
         density -= reference
         bounds = np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
         return ((density - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])).tolist()
