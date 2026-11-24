@@ -256,3 +256,41 @@ def test_every_frame_light_shift_undoes_its_change():
     assert flash[0] == pytest.approx(0.026) and flash[2] == pytest.approx(-0.045)
     with pytest.raises(ValueError):
         pc.for_frame("c41", False, "daylight", "moonlight")
+
+
+NORTH_CASCADES_001 = (Path(__file__).resolve().parents[2]
+                      / "diagnostics/north-cascades-roll/exp-roll/North Cascades (001).tiff")
+#: The roll film base the app measured on the North Cascades Vision3 50D roll
+#: (median of 15 frames); frame 001 reads 0.019 thinner in red
+NORTH_CASCADES_BASE = np.array([5.713026194440729, 6.183233986970475, 6.344506563437932])
+
+
+@pytest.mark.skipif(not NORTH_CASCADES_001.exists(), reason="the North Cascades roll is not present")
+@pytest.mark.parametrize("balance", [
+    {"nikon": True, "red": 0, "blue": 0},
+    {"nikon": False, "red": 0, "blue": 0},
+    {"nikon": False, "red": -0.3, "blue": 0},
+    {"nikon": False, "red": 0.3, "blue": -0.3},
+])
+def test_a_roll_black_denser_than_the_frame_does_not_clip_its_shadows(balance):
+    """User direction, 2026-11-23: "we should not be clipping the black
+    point". Frame 001's red base is thinner than the roll's; its left trees
+    clipped flat at the black (11.7 % in red at red 0). The ECN-2 roll black
+    stays; no scan code in the picture goes past the top code, at any colour
+    balance, with the LS-8000 black point off or on."""
+    correction = pc.for_frame("ecn2", False, "daylight", "overcast")
+    session = NikonEditSession(NORTH_CASCADES_001,
+                               roll_conversion=rn.RollConversion(base=NORTH_CASCADES_BASE, process=correction))
+    assert session.light_variant().context.roll_black is not None
+    source = session.sources["display"]
+    h, w = source.shape[:2]
+    picture = np.ascontiguousarray(source[h // 10: h - h // 10, w // 10: w - w // 10])
+    for ls in ({"enabled": False, "clip": False, "channel_mix": False},
+               {"enabled": True, "clip": True, "channel_mix": True}):
+        settings = EditSettings.from_mapping({"cms": False, "inversion_balance": balance, "ls5000_black": ls})
+        model = session.precalibration_model(settings)
+        ratio = np.asarray(model.selected_exposures / session.captured_exposures, dtype=np.float64)
+        native = session.light_source(picture, settings).astype(np.float64) \
+            * (session.native_max / 65535.0) * ratio
+        clipped = (native >= session.native_max).reshape(-1, 3).mean(axis=0)
+        assert np.all(clipped == 0.0), (balance, ls, clipped)

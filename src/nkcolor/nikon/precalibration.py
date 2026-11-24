@@ -362,6 +362,7 @@ class PrecalibrationBuilder:
                 variant=context.profile.variant,
                 black_densities=context.roll_black,
                 balance_shifts=settings.inversion_balance,
+                meter_high=None if context.roll_black is None else builder.thinnest_meter_codes(context.meter_pixels),
             )
             preoutput = builder.build_preoutput_tables(parameters)
             tables = builder.finish_builder_tables(

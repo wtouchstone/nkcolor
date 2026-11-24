@@ -292,13 +292,84 @@ def test_black_point_override_keeps_nikon_exact_by_default_and_moves_only_the_bl
     moved = nikonmd3.derive_builder_parameters(*args, black_densities=exact.high_density + 0.05)
     assert np.array_equal(moved.control_x, exact.control_x)
     assert np.all(moved.channel_end > exact.channel_end)
-    # 2026-11-08 (user report: "shadows still blue purple"): the black sits at
-    # full scale, in the table and in the scan exposure, so it is reachable
-    black = exact.high_density + 0.05
-    assert np.array_equal(moved.high_density, black)
+    # 2026-11-23 (user direction: "we should not be clipping the black
+    # point"): a black denser than the frame's thinnest pixel leaves full
+    # scale at that pixel, so the pixel is not clipped flat at the black
+    assert np.array_equal(moved.high_density, exact.high_density)
     assert moved.final_exposures == tuple(
+        int(v) for v in np.trunc(np.asarray(base_exposures, dtype=np.float64) * 10.0 ** exact.high_density)
+    )
+    # 2026-11-08 (user report: "shadows still blue purple"): a black thinner
+    # than the frame's thinnest pixel sits at full scale, in the table and in
+    # the scan exposure, so it is reachable
+    black = exact.high_density - 0.05
+    thinner = nikonmd3.derive_builder_parameters(*args, black_densities=black)
+    assert np.array_equal(thinner.high_density, black)
+    assert thinner.final_exposures == tuple(
         int(v) for v in np.trunc(np.asarray(base_exposures, dtype=np.float64) * 10.0 ** black)
     )
+
+
+def _black_fixture_args():
+    before, raw_pixels, characteristic, _result, _after, _tables = _read_builder_fixture()
+    width, height = struct.unpack_from("<2I", before, 0)
+    rect = struct.unpack_from("<4I", before, 8)
+    base_exposures = struct.unpack_from("<3I", before, 0x1C)
+    meter_exposures = struct.unpack_from("<3I", before, 0x28)
+    pixels = np.frombuffer(raw_pixels + b"\0\0", dtype="<u2").reshape(height, width, 4)[:, :, :3].copy()
+    ranges = nikonmd3.analyze_prescan(pixels, exposure=base_exposures, densities=nikonmd3.DEFAULT_DENSITIES, rect=rect)
+    resource = np.frombuffer(characteristic, dtype="<f8").reshape(4, 32)
+    return pixels, ranges, (resource[0], resource[1:], nikonmd3.DEFAULT_DENSITIES, ranges, base_exposures, meter_exposures)
+
+
+def test_no_meter_pixel_passes_full_scale_with_a_roll_black():
+    """User direction, 2026-11-23: "we should not be clipping the black
+    point". With a roll black, no meter code, inside Nikon's rectangle or
+    out of it, lands past full scale, on either builder; the black and the
+    curves do not move."""
+    pixels, ranges, args = _black_fixture_args()
+    base = np.asarray(args[4], dtype=np.float64)
+    meter = np.asarray(args[5], dtype=np.float64)
+    whole = nikonmd3.thinnest_meter_codes(pixels)
+    assert np.all(whole >= np.asarray(ranges.high))
+    for variant in (nikonmd3.SMALL_SCANNER_BUILDER, nikonmd3.LS8000_BUILDER):
+        plain = nikonmd3.derive_builder_parameters(*args, variant=variant)
+        for shift in (0.0, 0.05, 0.3):
+            black = np.asarray(plain.high_density) + shift
+            no_meter = nikonmd3.derive_builder_parameters(*args, variant=variant, black_densities=black)
+            params = nikonmd3.derive_builder_parameters(
+                *args, variant=variant, black_densities=black, meter_high=whole
+            )
+            assert np.array_equal(params.channel_end, no_meter.channel_end)
+            assert np.array_equal(params.control_y, no_meter.control_y)
+            assert params.top == no_meter.top and params.bottom == no_meter.bottom
+            # The whole meter's thinnest code, at the chosen exposure, fits
+            selected = np.asarray(params.final_exposures, dtype=np.float64)
+            assert np.all(whole * selected / meter <= 65535.0 * (1 + 1e-9)), (variant.name, shift)
+            assert np.all(np.asarray(params.high_density) <= np.log10(65535.0 / (whole * base / meter)) + 1e-12)
+
+
+def test_the_whole_meter_widens_full_scale_only_with_a_roll_black():
+    _pixels, ranges, args = _black_fixture_args()
+    exact = nikonmd3.derive_builder_parameters(*args)
+    wide = np.asarray(ranges.high, dtype=np.float64) * 1.2
+    # Nikon's own path never reads it
+    ignored = nikonmd3.derive_builder_parameters(*args, meter_high=wide)
+    assert ignored.final_exposures == exact.final_exposures
+    assert np.array_equal(ignored.high_density, exact.high_density)
+    black = np.asarray(exact.high_density) + 0.05
+    widened = nikonmd3.derive_builder_parameters(*args, black_densities=black, meter_high=wide)
+    assert np.allclose(widened.high_density, np.asarray(exact.high_density) - np.log10(1.2))
+
+
+def test_thinnest_meter_codes_skip_the_rail():
+    codes = np.zeros((2, 3, 3), dtype=np.uint16)
+    codes[0, 0] = (65535, 400, 65535)
+    codes[0, 1] = (30000, 65535, 20)
+    codes[1, 2] = (100, 41000, 65535)
+    assert nikonmd3.thinnest_meter_codes(codes).tolist() == [30000.0, 41000.0, 20.0]
+    # A channel with every code on the rail says nothing: code 1
+    assert nikonmd3.thinnest_meter_codes(np.full((1, 1, 3), 65535, dtype=np.uint16)).tolist() == [1.0, 1.0, 1.0]
 
 
 def test_balance_override_keeps_nikon_exact_by_default_and_moves_only_red_and_blue():

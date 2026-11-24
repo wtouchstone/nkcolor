@@ -527,6 +527,19 @@ def _code_density(code: np.ndarray) -> np.ndarray:
     return np.log10(65535.0 / values)
 
 
+def thinnest_meter_codes(meter_codes: np.ndarray) -> np.ndarray:
+    """Each channel's largest meter code below the rail, over the whole
+    meter image (``derive_builder_parameters`` ``meter_high``). Codes on the
+    rail are holes or clipped base: they say nothing about the film."""
+    codes = np.asarray(meter_codes).reshape(-1, 3)
+    out = np.ones(3, dtype=np.float64)
+    for c in range(3):
+        below = codes[:, c][codes[:, c] < 65535]
+        if below.size:
+            out[c] = float(below.max())
+    return out
+
+
 def derive_builder_parameters(
     master: np.ndarray,
     templates: np.ndarray,
@@ -538,6 +551,7 @@ def derive_builder_parameters(
     variant: BuilderVariant = SMALL_SCANNER_BUILDER,
     black_densities: Optional[Sequence[float]] = None,
     balance_shifts: Optional[Tuple[float, float]] = None,
+    meter_high: Optional[Sequence[float]] = None,
 ) -> BuilderParameters:
     """Transcribe the table setup in ``LS5000.md3:0x10011840``.
 
@@ -555,8 +569,14 @@ def derive_builder_parameters(
     thinnest meter pixel was denser than film base never reached black, and
     the shadows took that channel's colour (user report, 2026-11-07: "shadows
     still blue purple"; blue's thinnest pixel sat 0.02-0.23 above film base
-    on 20 of the 39 Berlin 500T frames). The default None keeps Nikon's exact
-    result.
+    on 20 of the 39 Berlin 500T frames). When the frame's thinnest meter
+    pixel is thinner than that black, full scale goes to the pixel instead,
+    so the scan does not clip it flat at the black; the black itself does not
+    move (user direction, 2026-11-23). ``meter_high`` widens that search to
+    the whole meter image (each channel's thinnest code below the rail, not
+    exposure-scaled, like ``ranges.high``): Nikon's analysis rectangle leaves
+    out the picture's edges. Both are used only with ``black_densities``. The
+    default None keeps Nikon's exact result.
 
     ``balance_shifts`` is not Nikon's either: the editor's manual colour
     balance (user request, 2026-11-02) gives the red and blue shifts in place
@@ -654,19 +674,33 @@ def derive_builder_parameters(
     top, bottom, contrast = _adjust_builder_range(
         factor, lower_span, upper_span, top, bottom, variant
     )
+    # The frame's thinnest meter pixel (Nikon's own full-scale density)
+    thinnest = high_density.copy()
+    if meter_high is not None:
+        whole = np.maximum(np.asarray(meter_high, dtype=np.float64).reshape(3) * scale, 1.0)
+        thinnest = np.minimum(thinnest, _code_density(whole))
     if variant.align_high_density_to_bottom:
         high_density = np.array([
             interpolate_characteristic(control_y[c], control_x[c], bottom)
             for c in range(3)
         ])
+        if black_densities is not None:
+            # Not Nikon's: a roll black denser than the frame's thinnest
+            # pixel put that pixel past full scale, and the scan clipped it
+            # flat at the black (user direction, 2026-11-23: "we should not
+            # be clipping the black point"). Full scale goes to the thinner
+            # of the two; the black stays where it is.
+            high_density = np.minimum(high_density, thinnest)
     density_at_top = np.array([
         interpolate_characteristic(control_y[c], control_x[c], top)
         for c in range(3)
     ])
     black_exposures = None
     if black_densities is not None and not variant.align_high_density_to_bottom:
-        # Film base at full scale: the table reads code 65,535 as the black
-        high_density = np.asarray(black, dtype=np.float64).copy()
+        # Film base at full scale: the table reads code 65,535 as the black.
+        # A frame pixel thinner than the black moves full scale out to it,
+        # so it is not clipped (user direction, 2026-11-23)
+        high_density = np.minimum(np.asarray(black, dtype=np.float64), thinnest)
         black_exposures = tuple(int(value) for value in np.trunc(base * 10.0 ** high_density))
 
     return BuilderParameters(
