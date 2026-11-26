@@ -77,8 +77,9 @@ def _value_at(x: np.ndarray, y: np.ndarray, slopes: np.ndarray, t: float) -> flo
 def to_unit(points: Iterable[Sequence[float]], low: float, high: float) -> Curve:
     """One curve in density above base, as the render's 0 to 1 curve over
     ``low`` to ``high``. Points outside the bounds are dropped; the curve's
-    value at each bound becomes an end point. Outputs outside 0 to 1 are
-    clipped, as the render clips them."""
+    value at each bound becomes an end point, unless it only repeats the
+    value of the point next to it. Outputs outside 0 to 1 are clipped, as
+    the render clips them."""
     values = np.asarray([(float(p[0]), float(p[1])) for p in points], dtype=np.float64)
     if values.ndim != 2 or len(values) < 2:
         raise ValueError("a density curve needs at least two points")
@@ -94,7 +95,18 @@ def to_unit(points: Iterable[Sequence[float]], low: float, high: float) -> Curve
     result.append((1.0, _value_at(x, y, slopes, 1.0)))
     out = np.clip(np.asarray([r[1] for r in result]), 0.0, 1.0)
     out = np.maximum.accumulate(out)
-    return tuple((round(float(a), 9), round(float(b), 9)) for (a, _), b in zip(result, out))
+    curve = [(round(float(a), 9), round(float(b), 9)) for (a, _), b in zip(result, out)]
+    # An added end point that repeats its neighbour's value changes nothing:
+    # a 0 to 1 curve is flat past its first and last points. Left in, it
+    # became a new point in the curve editor: a white point dragged left
+    # along the top got a second white point at 1 after the release (user
+    # report, 2026-11-25), and a black point dragged right along the bottom
+    # a second black point at 0.
+    if len(curve) > 2 and x[-1] < 1.0 - EDGE and curve[-1][1] == curve[-2][1]:
+        curve.pop()
+    if len(curve) > 2 and x[0] > EDGE and curve[0][1] == curve[1][1]:
+        curve.pop(0)
+    return tuple(curve)
 
 
 def to_density(points: Iterable[Sequence[float]], low: float, high: float) -> Curve:

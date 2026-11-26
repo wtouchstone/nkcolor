@@ -88,3 +88,20 @@ def test_unclipped_neutralizing_curves_keep_outputs_above_one():
     kept = roll_grey.neutralizing_curves(scale, np.zeros(3), np.ones(3), goal=goal, clip=False)
     assert max(p[1] for p in clipped["blue"]) == 1.0
     assert kept["blue"][-1][1] > 1.5
+
+
+def test_an_end_point_moved_inward_stays_the_end_point():
+    """User report, 2026-11-25: dragging the white point left along the top
+    of the pre-calibration curves spawned a second white point at 1 after
+    the release. The same for the black point dragged right along the
+    bottom."""
+    low, high = -0.04, 2.2
+    span = high - low
+    for unit in ([[0.0, 0.0], [0.8, 1.0]], [[0.2, 0.0], [1.0, 1.0]], [[0.2, 0.0], [0.5, 0.4], [0.8, 1.0]]):
+        density = to_density(unit, low, high)
+        back = to_unit(density, low, high)
+        assert np.allclose(back, unit, atol=1e-9), (unit, back)
+    # An end that the curve still moves stays: the extension past the last
+    # point rises
+    rising = to_unit([[low, low], [low + 0.8 * span, low + 0.7 * span]], low, high)
+    assert len(rising) == 3 and rising[-1][0] == 1.0 and rising[-1][1] > 0.7
