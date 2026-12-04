@@ -27,6 +27,22 @@ Optional steps:
 - During the scan, Digital ICE removes dust and scratches. It uses an
   infrared scan.
 - After the steps above, Digital GEM reduces grain, Digital ROC restores faded
-  colour, and Digital DEE brings out shadows and highlights.
+  colour, and Digital DEE brings out shadows and highlights. nkcolor runs an
+  exact copy of DEE. It does not run GEM or ROC yet.
 - Last, Nikon colour management mixes the colours to correct the scanner's
   colour. It converts the picture to a standard colour space such as sRGB.
+
+What nkcolor adds:
+
+- Pre-calibration, before step 2: an optional correction of the raw negative
+  for film that Nikon's fixed curve does not expect, such as ECN-2 film. It
+  changes the quick scan and the real scan alike, so Nikon then works on the
+  corrected negative.
+- Slides: no inversion. Nikon applies a small fixed table to each colour,
+  and nkcolor does the same.
+- A scan without the quick-scan data uses an older approximation that reads
+  only the pixels.
+
+More: `docs/architecture.md` (components, nkscan), `docs/rust-core.md`,
+`docs/capture-format.md`, `docs/emulation.md`, and the workspace
+`docs/NIKON-RECONSTRUCTION.md`.

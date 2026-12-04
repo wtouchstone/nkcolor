@@ -17,8 +17,9 @@ near full scale looks like a lower bit depth than it is. `BitLayout.confident`
 records the difference, and `read_scan(effective_bits=...)` lets you override.
 
 Note on why this matters less than it looks: a global scale factor on all
-channels is a *constant* in log density, and the model in docs/research/02-density-model.md
-is invariant to per-channel constants. So getting the scale wrong does not bias
+channels is a *constant* in log density, and the density model (see
+``density.py`` and ``nkcolor/docs/emulation.md``) is invariant to per-channel
+constants. So getting the scale wrong does not bias
 the fitted correction. It matters for two other things:
 
   1. clipping detection - we need the true full-scale value to know if a channel
@@ -65,7 +66,7 @@ class ScanData:
 
     `linear` is *proportional* to transmitted intensity, not absolute
     transmission - the proportionality constant is unknown per channel (LED
-    strength) and deliberately so. See docs/research/02-density-model.md section 1.1.
+    strength) and deliberately so. See ``nkcolor/docs/emulation.md``.
     """
 
     linear: np.ndarray  # float64, (H, W, 3), nominally [0, 1]
@@ -143,7 +144,7 @@ def read_scan(
         black_level: sensor dark offset, in raw integer units. Subtracted
             *before* normalization because - unlike LED imbalance - a dark
             offset is additive in intensity and so is NOT absorbed by the
-            per-channel density constant. See docs/research/02-density-model.md 1.2.
+            per-channel density constant.
     """
     arr = tifffile.imread(path)
     arr = np.asarray(arr)

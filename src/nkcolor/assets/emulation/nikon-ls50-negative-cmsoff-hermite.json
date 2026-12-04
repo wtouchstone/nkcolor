@@ -191,5 +191,5 @@
  "knots": 17,
  "placement": "nikoncurve.placement (legacy percentile rule)",
  "x_units": "density above film base, normalised to the placement anchors",
- "note": "Hermite family transcribed from NikonScan4.ds:0x10112c49; see docs/10-nikonscan-binaries.md section 4."
+ "note": "Hermite family transcribed from NikonScan4.ds:0x10112c49; see nkcolor-webui/docs/nikon-basic-color.md."
 }

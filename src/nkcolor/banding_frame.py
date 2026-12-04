@@ -28,8 +28,7 @@ each scan holds its own pattern:
   shape but its size changes along the sensor and from the first scan line
   to the last (2026-11-21, North Cascades frame 005: about 4 times from the
   left edge to the right edge in the top of the frame; one value per quarter
-  of the height left the top right corner;
-  ``diagnostics/banding-north-cascades-005``).
+  of the height left the top right corner).
 - Correction: subtract the value at each pixel's picture level, blended
   linearly between levels, bands and segments.
 

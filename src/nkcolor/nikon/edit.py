@@ -297,7 +297,7 @@ def _inversion_balance(value: object) -> Optional[Tuple[float, float]]:
     """Read ``{"nikon": bool, "red": value, "blue": value}`` as builder shifts.
 
     Positive red or blue makes the image more red or more blue (measured on
-    the LS-8000 capture, ``diagnostics/inversion-balance/direction.py``). The
+    the LS-8000 capture, 2026-11-02). The
     builder lowers its red curve by its red shift and raises its blue curve by
     its blue shift, so red changes sign here.
     """

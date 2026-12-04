@@ -1,6 +1,6 @@
 """Log-density space, and the normalization that makes it scanner-agnostic.
 
-The model (docs/research/02-density-model.md section 1):
+The model (see also ``nkcolor/docs/emulation.md``):
 
     d_k(x) = D_dye,k(x) + c_k        with  c_k = D_base,k - log10(I0_k)
 

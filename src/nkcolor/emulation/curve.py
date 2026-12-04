@@ -14,7 +14,8 @@ WHAT THIS IS
     grain; there is no room left for cross-channel behaviour.
 
     So the curve can simply be measured, rather than derived from the
-    unpublished builder. That is what `calib/*.json` holds.
+    unpublished builder. That is what the curve asset in
+    `nkcolor/src/nkcolor/assets/emulation/` holds.
 
 HOW IT IS REUSED ACROSS FRAMES
     The curve is stored against ABSOLUTE log density above the film base. The
@@ -32,13 +33,12 @@ HOW IT IS REUSED ACROSS FRAMES
     per-channel spread. See `placement` and `analysis_region`.
 
     The anchors MUST be measured on the uncorrected frame and frozen, or this
-    per-channel normalization eats the correction being tuned -
-    docs/research/05-integration.md section 1.
+    per-channel normalization eats the correction being tuned.
 
 WHAT IT REPRODUCES
-    Nikon Scan 4, negative mode, gamma 2.2, **CMS OFF**. Not the CMS-on path -
-    see the note in `docs/research/08-nikon-emulation.md` about why the current scan set
-    cannot isolate the colour stage.
+    Nikon Scan 4, negative mode, gamma 2.2, **CMS OFF**. Not the CMS-on path:
+    the paired scan set cannot isolate the colour stage. See
+    `nkcolor/docs/emulation.md`.
 """
 
 import json
@@ -54,7 +54,7 @@ CHANNELS = ("R", "G", "B")
 # Chosen by scoring the whole pipeline against Nikon's own renders. See
 # `placement` for the numbers and the caveat.
 #
-# RETUNED, `tools/search_rule.py`, docs/12 section 4.7. All six placement
+# RETUNED (see `nkcolor/docs/emulation.md`). All six placement
 # constants searched together with the curve rebuilt in each configuration's
 # own coordinate, on the 18 TRAINING frames only, six restarts, converged
 # (five of six land within 0.002 % of each other). Validated at --step 2:
@@ -82,8 +82,8 @@ LO_BASE_OFFSET = -0.40
 # TRIED AND REVERTED: shrunken rectangle percentiles.
 #
 # Nikon's own anchors were recovered by jointly fitting a shared curve and a
-# per-frame window against its renders (`tools/recover_nikon_anchors.py`, 63
-# pairs) and regressed on 40 pixel features. Fitted on training frames only:
+# per-frame window against its renders (63 pairs) and regressed on 40 pixel
+# features. Fitted on training frames only:
 #
 #     lo = 0.730 * rect_p0.05  - 0.0007
 #     hi = 0.947 * rect_p99.5  + 0.0656
@@ -114,7 +114,7 @@ LO_BASE_OFFSET = -0.40
 # ORIGINAL scan. Not square. See `analysis_region`. Set to None to disable.
 # Retuned with the rest of the placement constants (see above). cool-colors'
 # fitted inset was (50/425, 36/281) = (0.1176, 0.1281); searching it against the
-# render moves it to a wider, less tall rectangle. `tools/find_rect.py` reaches
+# render moves it to a wider, less tall rectangle. A separate search reaches
 # the same neighbourhood from a completely different objective - the spread of
 # the anchor percentile Nikon's own renders imply - which is the only
 # corroboration this constant has.
@@ -222,7 +222,7 @@ def placement(d_norm: np.ndarray, curve: Optional[NikonCurve] = None,
     consistently, that choice scored 0.279 - four times worse than where it
     started.
 
-Scored leave-one-frame-out by `tools/search_placement.py` over 80 rules:
+Scored leave-one-frame-out over 80 rules:
 
         rule                    LOO rms   |bright|
         p0.05..p99.5              1.33%      0.011   <- chosen

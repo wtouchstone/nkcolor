@@ -30,7 +30,7 @@ PROCESSOR_ORDER = ("roc_gem", "dee")
 
 #: Controls whose pixels match DRAGNKL1.dll in the A/B test. Add a name only
 #: when `tests/test_enhancement_ab.py` passes for it. DEE matches exactly
-#: (76 of 76 cases, largest error 0; `diagnostics/enhancement-ab/`).
+#: (76 of 76 cases, largest error 0).
 VERIFIED_PROCESSORS: frozenset = frozenset({"dee"})
 
 

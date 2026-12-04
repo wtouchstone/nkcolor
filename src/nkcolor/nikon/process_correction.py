@@ -1,7 +1,7 @@
 """Film process correction: film base, slopes and light, before Nikon's builder.
 
-User direction (2026-11-05), from the 500T mechanism work
-(``diagnostics/500t-mechanism/FINDINGS.md``, sections 1, 7 to 9). Nikon's
+User direction (2026-11-05), from the 500T mechanism work. The film process
+correction section of ``docs/ECN2-CORRECTION.md`` describes it. Nikon's
 fixed curves expect a C-41 negative. An ECN-2 negative differs in two ways,
 and a frame shot in a light the film is not balanced for adds a third:
 
@@ -47,16 +47,19 @@ from .grey_line import FS16, MAX_LIFT, POINTS, SPAN, NikonCurves
 #: Density-above-base stretch for ECN-2 film, red, green, blue, for a roll
 #: with no analysis of its own. A roll's analysis measures its own factors
 #: (``measured_factors``) and they take the place of this constant. Measured
-#: on the Vision3 250D CT test roll, ECN-2 3 min, with the roll analysis rule
-#: (``diagnostics/250d-xray-frames/FINDINGS.md``, section 4). User,
+#: on the Vision3 250D CT test roll (10 ColorChecker frames, ECN-2 3 min,
+#: LS-50) with the roll analysis rule; it gave the smallest grey error on
+#: that roll (rms red minus green 0.063 log exposure). User,
 #: 2026-11-13: "use the one that fits my current roll. have a dynamic one
 #: that can supercede it" and "i have better confidence on the ct dev roll
 #: than the xa roll. use CT". Until then it was (1.006, 1.0, 1.544), from
-#: the first 500T roll (``diagnostics/roll-slope-test``). Measured blue on
+#: the first 500T roll. Measured blue on
 #: other rolls: 500T 1.35-1.45, 250D 1.12-1.22.
 ECN2_SLOPE_FACTORS = (1.017, 1.0, 1.154)
 #: The green range of the roll's grey scale that the slope measurement fits,
-#: density above the roll film base (``diagnostics/250d-london-slopes``).
+#: density above the roll film base. On the London 250D roll the red factor
+#: depends on the range (0.84 at 0.10-0.80, 0.99 at 0.15-1.20, 1.10 at
+#: 0.30-1.40); blue stays at 1.20-1.22.
 SLOPE_FIT_GREEN = (0.15, 1.2)
 #: The fewest grey scale points in that range for a measurement.
 SLOPE_FIT_POINTS = 4
@@ -237,8 +240,7 @@ def nikon_slope_ratios(master, templates) -> Tuple[float, float]:
     """Red over green and blue over green slope of Nikon's fixed curves.
 
     Each channel's slope is the median step of its curve against the master
-    exposure from point 10 up, past the flat start (as
-    ``tools/roll_slope_test.py``).
+    exposure from point 10 up, past the flat start.
     """
     m = np.asarray(master, dtype=np.float64).reshape(-1)
     t = np.asarray(templates, dtype=np.float64).reshape(3, -1)
@@ -295,7 +297,7 @@ def measured_factors(green, red, blue, share, master, templates) -> Optional[Tup
     over ``SLOPE_FIT_GREEN``. A factor is Nikon's slope ratio over the
     film's, so the corrected film rises as Nikon's curves expect. On the
     London 250D roll this gave red 0.986, blue 1.218; leaving out one frame
-    moved them by 0.03 at most (``diagnostics/250d-london-slopes``). None
+    moved them by 0.03 at most. None
     when the grey scale has too few points in range, or a factor falls
     outside ``SLOPE_FACTOR_LIMITS``.
     """

@@ -5,9 +5,8 @@ measured Nikon input and output pairs here. Those pairs validate a future
 independent implementation. The runtime does not use them as image data.
 
 The setter transfer functions are already measured. They come from emulated
-execution of `DRAGNKL1.dll` (`nikonscan4/re/drag_emu.py`, results in
-`calib/drag-setter-curves.json`). The shipped copy is `setter-curves.json`
-next to this file. See `docs/research/23-drag-roc-gem-dee-interface.md`.
+execution of `DRAGNKL1.dll` (`nikonscan4/re/drag_emu.py`). The results were
+copied from the drag capture into `setter-curves.json` next to this file. See `docs/research/23-drag-roc-gem-dee-interface.md`.
 """
 
 from __future__ import annotations

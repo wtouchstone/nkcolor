@@ -465,7 +465,7 @@ def smooth_above_toe(green, red, blue, share):
     London 250D frames 02-18 a blue bump of +0.10 at green 1.0-1.3. True
     greys above green 0.3 follow one quadratic in each channel's offset from
     green within 0.006-0.015 rms on every chart roll; a straight line misses
-    Pro Image's blue by up to 0.074 (``diagnostics/grey-scale-smoothing``).
+    Pro Image's blue by up to 0.074.
 
     Each channel's offset from green, at the points from ``TOE_KNEE`` up,
     gets a share-weighted quadratic. The search result blends into it from
