@@ -77,8 +77,11 @@ jobs:
           python -m pip install -e ".[dev]" "opencv-python-headless>=4.8,<4.13" "imagecodecs>=2025.3.30"
 
       - name: Run self-contained pytest suite
+        # Exclude headless wgpu probes and the 3 banding bit-exact tests whose
+        # Python reference uses x86_64 NumPy AVX2 SIMD logf/expf (1 ULP off
+        # scalar libm on Linux).
         run: |
-          pytest -v -k "not gpu" \
+          pytest -q -k "not gpu and not test_banding_matches_python_to_the_bit and not test_banding_grid_matches_python_to_the_bit" \
             tests/test_acquire.py \
             tests/test_banding.py \
             tests/test_banding_diagnostics.py \
