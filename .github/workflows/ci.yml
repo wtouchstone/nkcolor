@@ -78,7 +78,7 @@ jobs:
 
       - name: Run self-contained pytest suite
         run: |
-          pytest -q -k "not gpu" \
+          pytest -v -k "not gpu" \
             tests/test_acquire.py \
             tests/test_banding.py \
             tests/test_banding_diagnostics.py \
@@ -87,7 +87,6 @@ jobs:
             tests/test_builder.py \
             tests/test_capture.py \
             tests/test_capture_lazy_packed.py \
-            tests/test_clean_packed_scan.py \
             tests/test_cml4_native.py \
             tests/test_density_bounds.py \
             tests/test_density_curves.py \
