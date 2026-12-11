@@ -503,6 +503,9 @@ pub struct FolderItem {
     pub path: Option<PathBuf>,
     /// True for the packed scan, whose hash the bundle already holds.
     pub scan_source: bool,
+    /// Precomputed SHA-256 hex digest for an external source file already
+    /// hashed during packaging (e.g. external scan or infrared TIFF).
+    pub prehashed: Option<Value>,
 }
 
 /// The hash loop of `CaptureBundle.verify` for a folder capture.
@@ -522,6 +525,12 @@ pub fn verify_folder(items: &[FolderItem], scan_source_sha256: &Value) -> Result
             return Err(error);
         }
         let mismatch = || Error::value(format!("capture file hash mismatch: {}", item.relative.py_str()));
+        if let Some(prehashed) = &item.prehashed {
+            if !prehashed.py_eq(&item.expected) {
+                return Err(mismatch());
+            }
+            continue;
+        }
         if item.scan_source {
             if !scan_source_sha256.py_eq(&item.expected) {
                 return Err(mismatch());

@@ -87,30 +87,25 @@ class NikonRenderer:
         return apply_rgb_tables_python(codes, model.rendered_tables)
 
     def extended_tables(self, model: PrecalibrationModel) -> np.ndarray:
+        """Normalized unclipped linear pre-output tables (``1.0 == 65,535``)
+        used by the pre-fixed hybrid highlight recovery."""
         context = self.context
         indexes = np.arange(context.native_max + 1, dtype=np.uint32) << (
             16 - context.native_bits
         )
         unclipped = builder.build_unclipped_preoutput_tables(model.parameters)[:, indexes]
-        top_slope = max(
-            1.0,
-            float(int(self.assets.fixed[-1]) - int(self.assets.fixed[-2])),
-        )
-        native = get_native_core(native_pixels.HIGHLIGHT_RECOVERY)
-        if native is not None:
-            return native_pixels.extend_tables(
-                native, unclipped, model.rendered_tables, float(self.assets.fixed[-1]), top_slope
-            )
-        extended = model.rendered_tables.astype(np.float64)
-        over = unclipped > FS16
-        if np.any(over):
-            fixed_extended = float(self.assets.fixed[-1]) + (unclipped - FS16) * top_slope
-            continued = FS16 * np.power(
-                np.maximum(fixed_extended, 0.0) / FS16,
-                1.0 / 2.2,
-            )
-            extended[over] = continued[over]
-        return extended
+        return np.ascontiguousarray(unclipped / float(FS16), dtype=np.float64)
+
+    def recovery_output_lut(self) -> np.ndarray:
+        """Exact 65,536-entry pre-output -> display uint16 LUT matching
+        Nikon's fixed output table (including LS-8000 black clip if active)
+        and gamma."""
+        shift = 16 - self.context.native_bits
+        device = (self.assets.fixed >> shift).astype(np.float32)
+        device16 = np.rint(
+            device * np.float32(FS16 / self.context.native_max)
+        ).astype(np.uint16)
+        return np.ascontiguousarray(self.assets.gamma[device16], dtype=np.uint16)
 
     def _cms_instance(self) -> NikonCML4:
         if not self.context.cms_supported:
@@ -136,7 +131,11 @@ class NikonRenderer:
         codes = self.corrected_codes(source, model)
         if highlight_recovery:
             output = custom_recovery.recover(
-                codes, self.extended_tables(model), float(highlight_headroom)
+                codes,
+                self.extended_tables(model),
+                float(highlight_headroom),
+                model.rendered_tables,
+                self.recovery_output_lut(),
             )
         else:
             output = self.apply_tables(codes, model)

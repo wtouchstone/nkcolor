@@ -38,7 +38,13 @@ def _browser_render(session, source, browser):
     codes = session.renderer_for(EditSettings.from_mapping({})).corrected_codes(light, browser.model)
     if browser.extended is None:
         return session.renderer_for(EditSettings.from_mapping({})).apply_tables(codes, browser.model)
-    return custom_recovery.recover(codes, browser.extended, browser.headroom)
+    return custom_recovery.recover(
+        codes,
+        browser.extended,
+        browser.headroom,
+        browser.model.rendered_tables,
+        browser.output_lut,
+    )
 
 
 @pytest.mark.parametrize(

@@ -703,19 +703,90 @@ fn stream_rows(
     let height = pixels.height();
     let row_bytes = (pixels.width() * pixels.channels() * 2).max(1);
     let block_rows = ((16 * 1024 * 1024) / row_bytes).max(1);
-    let mut buffer = vec![0u8; (block_rows.min(height.max(1)) * row_bytes) as usize];
-    let mut start = 0u64;
-    while start < height {
-        let rows = block_rows.min(height - start);
-        let block = &mut buffer[..(rows * row_bytes) as usize];
-        pixels.rows(start, rows, block)?;
-        digest.update(&*block);
-        if write {
-            file.write_all(block).map_err(|error| Error::io(&error, path))?;
+    let cap = (block_rows.min(height.max(1)) * row_bytes) as usize;
+    if height <= block_rows {
+        // Small scan: single block, no thread overhead.
+        let mut buffer = vec![0u8; cap];
+        if height > 0 {
+            pixels.rows(0, height, &mut buffer)?;
+            if write {
+                let mut write_result: Result<()> = Ok(());
+                let slice: &[u8] = &buffer;
+                std::thread::scope(|s| {
+                    let h = s.spawn(|| {
+                        digest.update(slice);
+                    });
+                    write_result = file.write_all(slice).map_err(|error| Error::io(&error, path));
+                    let _ = h.join();
+                });
+                write_result?;
+            } else {
+                digest.update(&buffer);
+            }
         }
-        start += rows;
-        progress(start as f64 / height.max(1) as f64);
+        progress(1.0);
+        return Ok(());
     }
+    // Large scan: overlap reading/interleaving block N+1 on the calling thread
+    // with parallel SHA-256 + disk write of block N on background threads.
+    // Two 16 MB ping-pong buffers keep peak extra memory bounded to ~32 MB.
+    let (to_consumer, from_producer) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(1);
+    let (to_producer, from_consumer) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let _ = to_producer.send(vec![0u8; cap]);
+    let _ = to_producer.send(vec![0u8; cap]);
+
+    let mut producer_result: Result<()> = Ok(());
+    let mut consumer_result: Result<()> = Ok(());
+
+    std::thread::scope(|scope| {
+        let consumer = scope.spawn(|| -> Result<()> {
+            for (buf, len) in from_producer {
+                let slice = &buf[..len];
+                if write {
+                    let mut write_res: Result<()> = Ok(());
+                    std::thread::scope(|inner| {
+                        let h = inner.spawn(|| {
+                            digest.update(slice);
+                        });
+                        write_res = file.write_all(slice).map_err(|error| Error::io(&error, path));
+                        let _ = h.join();
+                    });
+                    write_res?;
+                } else {
+                    digest.update(slice);
+                }
+                if to_producer.send(buf).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let mut start = 0u64;
+        while start < height {
+            let Ok(mut buf) = from_consumer.recv() else {
+                break;
+            };
+            let rows = block_rows.min(height - start);
+            let len = (rows * row_bytes) as usize;
+            if let Err(err) = pixels.rows(start, rows, &mut buf[..len]) {
+                producer_result = Err(err);
+                break;
+            }
+            start += rows;
+            progress(start as f64 / height.max(1) as f64);
+            if to_consumer.send((buf, len)).is_err() {
+                break;
+            }
+        }
+        drop(to_consumer);
+        consumer_result = consumer
+            .join()
+            .unwrap_or_else(|_| Err(Error::runtime("packed TIFF writer thread panicked")));
+    });
+
+    producer_result?;
+    consumer_result?;
     Ok(())
 }
 
@@ -756,6 +827,9 @@ pub fn write_packed(
     let mut digest = pixel_digest_start("uint16", &shape);
     let mut file = create(path)?;
     if let Some(layout) = &layout {
+        // Pre-allocate one contiguous extent before streaming hundreds of MB,
+        // avoiding NTFS extent fragmentation and metadata flushes on Windows.
+        let _ = file.set_len(layout.data_offset + nbytes);
         file.seek(SeekFrom::Start(layout.data_offset))
             .map_err(|error| Error::io(&error, path))?;
     }

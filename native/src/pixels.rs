@@ -228,34 +228,168 @@ pub unsafe extern "C" fn nkcolor_rotate_bilinear(
 }
 
 // ---------------------------------------------------------------------------
-// Highlight recovery
+// Highlight recovery (Column 5: chroma-preserving fixed+gamma + conservative
+// ratio-preserving peak-adaptive smooth C1 shoulder)
 
-/// `np.rint(np.clip(value / headroom, 0.0, 65535))`, as uint16.
+pub(crate) const HIGHLIGHT_KNEE_MIN: f64 = 0.80;
+pub(crate) const HIGHLIGHT_KNEE_ALPHA: f64 = 1.5;
+pub(crate) const MAX_HIGHLIGHT_HEADROOM: f64 = 16.0;
+const OUTPUT_LUT_LEN: usize = 65_536;
+const OUTPUT_LUT_SLOPE_STEP: usize = 256;
+
 #[inline]
-fn recovered(value: f64, headroom: f64) -> u16 {
-    let scaled = value / headroom;
-    let low = if scaled > 0.0 { scaled } else { 0.0 };
-    let clipped = if low < FS16 { low } else { FS16 };
-    clipped.round_ties_even() as u16
+pub(crate) fn output_lut_top_slope(output_lut: &[u16]) -> f64 {
+    let top = output_lut[OUTPUT_LUT_LEN - 1] as f64;
+    let prev = output_lut[OUTPUT_LUT_LEN - 1 - OUTPUT_LUT_SLOPE_STEP] as f64;
+    let slope = (top - prev) / (OUTPUT_LUT_SLOPE_STEP as f64);
+    if slope > 0.0 { slope } else { 0.0 }
 }
 
-/// Render corrected scan codes through the extended float64 tables and
-/// divide by the highlight white point (`edit._render_inversion`).
+/// Conservative adaptive knee in display space: `1.0` when `peak <= 1.0`
+/// (exact identity), ramping gently down toward `HIGHLIGHT_KNEE_MIN` (0.80)
+/// as `peak - 1.0` grows so midtones (`<= 0.80`) are never touched.
+#[inline]
+pub(crate) fn adaptive_knee(peak: f64) -> f64 {
+    if peak <= 1.0 {
+        return 1.0;
+    }
+    let span = 1.0 - HIGHLIGHT_KNEE_MIN;
+    HIGHLIGHT_KNEE_MIN + span / (1.0 + (HIGHLIGHT_KNEE_ALPHA / span) * (peak - 1.0))
+}
+
+/// Smooth C1-at-both-ends shoulder on `[knee, peak] -> [knee, 1.0]`:
+/// `f(knee) = knee`, `f'(knee) = 1`, `f(peak) = 1`, `f'(peak) = 0`.
+#[inline]
+pub(crate) fn ratio_c1_shoulder(value: f64, knee: f64, peak: f64) -> f64 {
+    if value <= knee {
+        return if value > 0.0 { value } else { 0.0 };
+    }
+    if value >= peak || peak <= 1.0 || knee >= 1.0 {
+        return 1.0;
+    }
+    let span_in = peak - knee;
+    let span_out = 1.0 - knee;
+    let r = span_in / span_out;
+    let u = (value - knee) / span_in;
+    knee + span_out * (1.0 - (1.0 - u).powf(r))
+}
+
+/// Render corrected scan codes into chroma-preserving in-gamut RGB16 plus a
+/// per-pixel display-space highlight scale (`>= 1.0`). Below `m <= 1.0`,
+/// output is bit-for-bit exact Nikon (`rendered`) with `scale = 1.0`. Above
+/// `m > 1.0`, `output_lut` runs on normalized `u / m` (preserving Nikon's
+/// highlight color) and `scale = 1.0 + (min(m, 16.0) - 1.0) * s_top`.
 ///
 /// # Safety
 ///
-/// `codes` and `output` must address `pixels * 3` words; `tables` must
-/// address `3 * entries` values.
+/// `codes` and `output` must address `pixels * 3` words; `scale_out` must
+/// address `pixels` floats; `tables` and `rendered` must address `3 * entries`
+/// values; `output_lut` must address `65_536` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_highlight_unclipped_rgb16(
+    codes: *const u16,
+    output: *mut u16,
+    scale_out: *mut f32,
+    pixels: usize,
+    tables: *const f64,
+    rendered: *const u16,
+    entries: usize,
+    output_lut: *const u16,
+) -> i32 {
+    if codes.is_null()
+        || output.is_null()
+        || scale_out.is_null()
+        || tables.is_null()
+        || rendered.is_null()
+        || output_lut.is_null()
+    {
+        return INVALID_POINTER;
+    }
+    let (Some(words), Some(table_words)) = (pixels.checked_mul(3), entries.checked_mul(3)) else {
+        return INVALID_ARGUMENT;
+    };
+    if entries == 0 {
+        return INVALID_ARGUMENT;
+    }
+    let codes = unsafe { slice::from_raw_parts(codes, words) };
+    let output = unsafe { slice::from_raw_parts_mut(output, words) };
+    let scale_out = unsafe { slice::from_raw_parts_mut(scale_out, pixels) };
+    let tables = unsafe { slice::from_raw_parts(tables, table_words) };
+    let rendered = unsafe { slice::from_raw_parts(rendered, table_words) };
+    let output_lut = unsafe { slice::from_raw_parts(output_lut, OUTPUT_LUT_LEN) };
+    let s_top = output_lut_top_slope(output_lut);
+
+    let apply = |((input, result), scale_slot): ((&[u16], &mut [u16]), &mut f32)| -> Result<(), ()> {
+        let c0 = input[0] as usize;
+        let c1 = input[1] as usize;
+        let c2 = input[2] as usize;
+        if c0 >= entries || c1 >= entries || c2 >= entries {
+            return Err(());
+        }
+        let u0 = tables[c0];
+        let u1 = tables[entries + c1];
+        let u2 = tables[2 * entries + c2];
+        let first = if u1 > u0 { u1 } else { u0 };
+        let m = if u2 > first { u2 } else { first };
+        if m <= 1.0 {
+            result[0] = rendered[c0];
+            result[1] = rendered[entries + c1];
+            result[2] = rendered[2 * entries + c2];
+            *scale_slot = 1.0;
+            return Ok(());
+        }
+        let inv_m = 1.0 / m;
+        let channels = [u0, u1, u2];
+        for channel in 0..3 {
+            let norm = channels[channel] * inv_m;
+            let low = if norm > 0.0 { norm } else { 0.0 };
+            let clamped = if low < 1.0 { low } else { 1.0 };
+            let index = (clamped * FS16).round_ties_even() as usize;
+            result[channel] = output_lut[index];
+        }
+        let m_cap = if m < MAX_HIGHLIGHT_HEADROOM { m } else { MAX_HIGHLIGHT_HEADROOM };
+        *scale_slot = (1.0 + (m_cap - 1.0) * s_top) as f32;
+        Ok(())
+    };
+    let status = if parallel::should_parallel(pixels) {
+        parallel::run(|| {
+            codes
+                .par_chunks_exact(3)
+                .zip(output.par_chunks_exact_mut(3))
+                .zip(scale_out.par_iter_mut())
+                .try_for_each(apply)
+        })
+    } else {
+        codes
+            .chunks_exact(3)
+            .zip(output.chunks_exact_mut(3))
+            .zip(scale_out.iter_mut())
+            .try_for_each(apply)
+    };
+    if status.is_err() { CODE_OUT_OF_RANGE } else { OK }
+}
+
+/// Standalone highlight recovery (`custom_recovery.recover`): chroma-preserving
+/// `output_lut(u / m) * (1 + (m - 1) * s_top)` followed by one conservative
+/// ratio-preserving peak-adaptive smooth C1 shoulder (`k_min = 0.80`).
+///
+/// # Safety
+///
+/// `codes` and `output` must address `pixels * 3` words; `tables` and
+/// `rendered` must address `3 * entries` values; `output_lut` must address
+/// `65_536` words.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
     codes: *const u16,
     output: *mut u16,
     pixels: usize,
     tables: *const f64,
+    rendered: *const u16,
     entries: usize,
     headroom: f64,
+    output_lut: *const u16,
 ) -> i32 {
-    if codes.is_null() || output.is_null() || tables.is_null() {
+    if codes.is_null() || output.is_null() || tables.is_null() || rendered.is_null() || output_lut.is_null() {
         return INVALID_POINTER;
     }
     let (Some(words), Some(table_words)) = (pixels.checked_mul(3), entries.checked_mul(3)) else {
@@ -267,13 +401,72 @@ pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
     let codes = unsafe { slice::from_raw_parts(codes, words) };
     let output = unsafe { slice::from_raw_parts_mut(output, words) };
     let tables = unsafe { slice::from_raw_parts(tables, table_words) };
+    let rendered = unsafe { slice::from_raw_parts(rendered, table_words) };
+    let output_lut = unsafe { slice::from_raw_parts(output_lut, OUTPUT_LUT_LEN) };
+    let s_top = output_lut_top_slope(output_lut);
+    let h_cap = if headroom < MAX_HIGHLIGHT_HEADROOM { headroom } else { MAX_HIGHLIGHT_HEADROOM };
+    let disp_peak = if h_cap > 1.0 && s_top > 0.0 {
+        1.0 + (h_cap - 1.0) * s_top
+    } else {
+        1.0
+    };
+    let knee = adaptive_knee(disp_peak);
+    let active = disp_peak > 1.0 + 1e-9 && knee < 1.0 - 1e-9;
+
     let apply = |(input, result): (&[u16], &mut [u16])| -> Result<(), ()> {
-        for channel in 0..3 {
-            let code = input[channel] as usize;
-            if code >= entries {
-                return Err(());
+        let c0 = input[0] as usize;
+        let c1 = input[1] as usize;
+        let c2 = input[2] as usize;
+        if c0 >= entries || c1 >= entries || c2 >= entries {
+            return Err(());
+        }
+        if !active {
+            result[0] = rendered[c0];
+            result[1] = rendered[entries + c1];
+            result[2] = rendered[2 * entries + c2];
+            return Ok(());
+        }
+        let u0 = tables[c0];
+        let u1 = tables[entries + c1];
+        let u2 = tables[2 * entries + c2];
+        let first = if u1 > u0 { u1 } else { u0 };
+        let m_lin = if u2 > first { u2 } else { first };
+        let (d0, d1, d2) = if m_lin <= 1.0 {
+            let r0 = rendered[c0];
+            let r1 = rendered[entries + c1];
+            let r2 = rendered[2 * entries + c2];
+            let max_r = r0.max(r1).max(r2);
+            if (max_r as f64) / FS16 <= knee {
+                result[0] = r0;
+                result[1] = r1;
+                result[2] = r2;
+                return Ok(());
             }
-            result[channel] = recovered(tables[channel * entries + code], headroom);
+            (r0 as f64 / FS16, r1 as f64 / FS16, r2 as f64 / FS16)
+        } else {
+            let inv_m = 1.0 / m_lin;
+            let m_cap = if m_lin < MAX_HIGHLIGHT_HEADROOM { m_lin } else { MAX_HIGHLIGHT_HEADROOM };
+            let scale = 1.0 + (m_cap - 1.0) * s_top;
+            let mut d = [0.0_f64; 3];
+            let channels = [u0, u1, u2];
+            for ch in 0..3 {
+                let norm = channels[ch] * inv_m;
+                let clamped = norm.clamp(0.0, 1.0);
+                let idx = (clamped * FS16).round_ties_even() as usize;
+                d[ch] = (output_lut[idx] as f64 / FS16) * scale;
+            }
+            (d[0], d[1], d[2])
+        };
+        let m_disp = d0.max(d1).max(d2);
+        let factor = if m_disp > knee {
+            ratio_c1_shoulder(m_disp, knee, disp_peak) / m_disp
+        } else {
+            1.0
+        };
+        let vals = [d0 * factor, d1 * factor, d2 * factor];
+        for ch in 0..3 {
+            let clamped = vals[ch].clamp(0.0, 1.0);
+            result[ch] = (clamped * FS16).round_ties_even() as u16;
         }
         Ok(())
     };
@@ -285,19 +478,11 @@ pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
     if status.is_err() { CODE_OUT_OF_RANGE } else { OK }
 }
 
-const BLOCK: usize = 8;
-
-/// The median of 64 values as NumPy computes it: the mean of the two middle
-/// values, `(a + b) / 2`.
-#[inline]
-fn median64(values: &mut [f64; BLOCK * BLOCK]) -> f64 {
-    values.sort_unstable_by(f64::total_cmp);
-    let half = BLOCK * BLOCK / 2;
-    (values[half - 1] + values[half]) / 2.0
-}
+const BLOCK: usize = 4;
 
 /// `custom_recovery.stable_highlight_samples(np.max(values, axis=2))` for
-/// the extended-table values of an H by W block of corrected codes.
+/// the normalized linear pre-output tables of an H by W block of corrected
+/// codes (4x4 block average).
 ///
 /// Writes the samples to `output` (room for `height * width` values) and
 /// their count to `count`.
@@ -353,17 +538,20 @@ pub unsafe extern "C" fn nkcolor_highlight_samples_rgb16(
     let block_rows = height / BLOCK;
     let block_columns = width / BLOCK;
     let samples = &mut output[..block_rows * block_columns];
+    let block_count = (BLOCK * BLOCK) as f64;
     let apply = |(block_row, row): (usize, &mut [f64])| {
-        let mut values = [0.0_f64; BLOCK * BLOCK];
         for (block_column, sample) in row.iter_mut().enumerate() {
-            for dy in 0..BLOCK {
-                for dx in 0..BLOCK {
-                    let y = block_row * BLOCK + dy;
-                    let x = block_column * BLOCK + dx;
-                    values[dy * BLOCK + dx] = brightest(y * width + x);
-                }
+            let mut row_sums = [0.0_f64; BLOCK];
+            for (dy, row_sum) in row_sums.iter_mut().enumerate() {
+                let row_offset = (block_row * BLOCK + dy) * width + block_column * BLOCK;
+                let b0 = brightest(row_offset);
+                let b1 = brightest(row_offset + 1);
+                let b2 = brightest(row_offset + 2);
+                let b3 = brightest(row_offset + 3);
+                *row_sum = (b0 + b1) + (b2 + b3);
             }
-            *sample = median64(&mut values);
+            let total = (row_sums[0] + row_sums[1]) + (row_sums[2] + row_sums[3]);
+            *sample = total / block_count;
         }
     };
     if parallel::should_parallel(pixels) {
@@ -480,10 +668,17 @@ mod tests {
     }
 
     #[test]
-    fn recovered_rounds_half_to_even_and_clips() {
-        assert_eq!(recovered(2.5, 1.0), 2);
-        assert_eq!(recovered(3.5, 1.0), 4);
-        assert_eq!(recovered(-4.0, 1.0), 0);
-        assert_eq!(recovered(70000.0, 1.0), 65535);
+    fn adaptive_c1_shoulder_is_conservative_and_reaches_white() {
+        assert_eq!(adaptive_knee(1.0), 1.0);
+        let k_105 = adaptive_knee(1.05);
+        assert!(k_105 > 0.93 && k_105 < 0.96);
+        let k_big = adaptive_knee(10.0);
+        assert!((HIGHLIGHT_KNEE_MIN..0.81).contains(&k_big));
+        assert_eq!(ratio_c1_shoulder(0.5, k_105, 1.05), 0.5);
+        assert_eq!(ratio_c1_shoulder(-0.2, k_105, 1.05), 0.0);
+        let at_1 = ratio_c1_shoulder(1.0, k_105, 1.05);
+        assert!(at_1 > k_105 && at_1 < 1.0);
+        assert_eq!(ratio_c1_shoulder(1.05, k_105, 1.05), 1.0);
+        assert_eq!(ratio_c1_shoulder(2.0, k_105, 1.05), 1.0);
     }
 }

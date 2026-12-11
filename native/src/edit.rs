@@ -475,6 +475,243 @@ pub unsafe extern "C" fn nkcolor_finish_builder_tables(
     OK
 }
 
+const HDR_TABLE_LEN: usize = 65_536;
+const HDR_TABLE_MAX: f64 = 4.0;
+const HDR_BLOCK: usize = 4;
+const FS16_F64: f64 = 65_535.0;
+
+#[inline]
+fn lookup_hdr_table(table: &[f32], top_slope: f32, value: f64) -> f64 {
+    if value <= 0.0 {
+        return (table[0] as f64).max(0.0);
+    }
+    if value >= HDR_TABLE_MAX {
+        let base = table[HDR_TABLE_LEN - 1] as f64;
+        let out = base + (value - HDR_TABLE_MAX) * (top_slope as f64);
+        return if out > 0.0 { out } else { 0.0 };
+    }
+    let pos = (value / HDR_TABLE_MAX) * ((HDR_TABLE_LEN - 1) as f64);
+    let idx = pos as usize;
+    let frac = pos - (idx as f64);
+    let a = table[idx] as f64;
+    let b = table[idx + 1] as f64;
+    let out = a + (b - a) * frac;
+    if out > 0.0 { out } else { 0.0 }
+}
+
+#[inline]
+fn eval_hdr_pixel(
+    input: &[u16],
+    scale: f64,
+    tables: Option<&[f32]>,
+    top_slopes: Option<&[f32]>,
+    grades: Option<&[i32]>,
+) -> [f64; 3] {
+    let mut values = [
+        (input[0] as f64 / FS16_F64) * scale,
+        (input[1] as f64 / FS16_F64) * scale,
+        (input[2] as f64 / FS16_F64) * scale,
+    ];
+    if let (Some(tbl), Some(slopes)) = (tables, top_slopes) {
+        for ch in 0..3 {
+            let offset = ch * HDR_TABLE_LEN;
+            values[ch] = lookup_hdr_table(&tbl[offset..offset + HDR_TABLE_LEN], slopes[ch], values[ch]);
+        }
+    }
+    if let Some(offsets) = grades {
+        let luma_f = values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722;
+        let luma = (luma_f.clamp(0.0, 1.0) * FS16_F64).round_ties_even() as usize;
+        for ch in 0..3 {
+            let shifted = values[ch] + (offsets[luma * 3 + ch] as f64) / FS16_F64;
+            values[ch] = if shifted > 0.0 { shifted } else { 0.0 };
+        }
+    }
+    values
+}
+
+/// Measure 4x4 block-averaged post-output peak samples for single-shoulder HDR
+/// highlight recovery.
+///
+/// # Safety
+///
+/// `source` must address `height * width * 3` words. `scale` if non-null must
+/// address `height * width` floats. `tables` if non-null must address
+/// `3 * 65_536` floats and `top_slopes` 3 floats. `grade_offsets` if non-null
+/// must address `3 * 65_536` ints. `output` must address `height * width`
+/// floats (`f64`) and `count` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_output_edit_hdr_samples_f32(
+    source: *const u16,
+    scale: *const f32,
+    height: usize,
+    width: usize,
+    tables: *const f32,
+    top_slopes: *const f32,
+    grade_offsets: *const i32,
+    output: *mut f64,
+    count: *mut usize,
+) -> i32 {
+    if source.is_null() || output.is_null() || count.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(pixels) = height.checked_mul(width) else {
+        return INVALID_ARGUMENT;
+    };
+    let Some(words) = checked_rgb_len(pixels) else {
+        return INVALID_ARGUMENT;
+    };
+    if pixels == 0 {
+        unsafe { *count = 0 };
+        return OK;
+    }
+    let source = unsafe { slice::from_raw_parts(source, words) };
+    let scales = if scale.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(scale, pixels) })
+    };
+    let tables_opt = if tables.is_null() || top_slopes.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(tables, 3 * HDR_TABLE_LEN) })
+    };
+    let slopes_opt = if tables.is_null() || top_slopes.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(top_slopes, 3) })
+    };
+    let grades = if grade_offsets.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(grade_offsets, 3 * HDR_TABLE_LEN) })
+    };
+
+    let pixel_max = |idx: usize| -> f64 {
+        let s = match scales {
+            Some(sc) => sc[idx] as f64,
+            None => 1.0,
+        };
+        let v = eval_hdr_pixel(&source[idx * 3..idx * 3 + 3], s, tables_opt, slopes_opt, grades);
+        v[0].max(v[1]).max(v[2])
+    };
+
+    if height >= HDR_BLOCK && width >= HDR_BLOCK {
+        let rows = height / HDR_BLOCK;
+        let cols = width / HDR_BLOCK;
+        let out_len = rows * cols;
+        let out = unsafe { slice::from_raw_parts_mut(output, out_len) };
+        let compute_row = |(br, row_out): (usize, &mut [f64])| {
+            let r0 = br * HDR_BLOCK;
+            for (bc, slot) in row_out.iter_mut().enumerate() {
+                let c0 = bc * HDR_BLOCK;
+                let mut row_sums = [0.0_f64; HDR_BLOCK];
+                for (dr, row_sum) in row_sums.iter_mut().enumerate() {
+                    let base = (r0 + dr) * width + c0;
+                    let p0 = pixel_max(base);
+                    let p1 = pixel_max(base + 1);
+                    let p2 = pixel_max(base + 2);
+                    let p3 = pixel_max(base + 3);
+                    *row_sum = (p0 + p1) + (p2 + p3);
+                }
+                *slot = ((row_sums[0] + row_sums[1]) + (row_sums[2] + row_sums[3])) / 16.0;
+            }
+        };
+        if parallel::should_parallel(pixels) {
+            parallel::run(|| out.par_chunks_exact_mut(cols).enumerate().for_each(compute_row));
+        } else {
+            out.chunks_exact_mut(cols).enumerate().for_each(compute_row);
+        }
+        unsafe { *count = out_len };
+    } else {
+        let out = unsafe { slice::from_raw_parts_mut(output, pixels) };
+        for (idx, slot) in out.iter_mut().enumerate() {
+            *slot = pixel_max(idx);
+        }
+        unsafe { *count = pixels };
+    }
+    OK
+}
+
+/// Apply unclipped output tone tables + grading + ONE conservative
+/// ratio-preserving peak-adaptive smooth C1 shoulder (`k_min = 0.80`).
+///
+/// # Safety
+///
+/// `source` and `output` must address `pixels * 3` words. `scale` if non-null
+/// must address `pixels` floats. `tables` if non-null must address `3 * 65_536`
+/// floats and `top_slopes` 3 floats. `grade_offsets` if non-null must address
+/// `3 * 65_536` ints.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_output_edit_hdr_rgb16(
+    source: *const u16,
+    scale: *const f32,
+    output: *mut u16,
+    pixels: usize,
+    tables: *const f32,
+    top_slopes: *const f32,
+    grade_offsets: *const i32,
+    peak: f64,
+) -> i32 {
+    if source.is_null() || output.is_null() {
+        return INVALID_POINTER;
+    }
+    let Some(words) = checked_rgb_len(pixels) else {
+        return INVALID_ARGUMENT;
+    };
+    let source = unsafe { slice::from_raw_parts(source, words) };
+    let output = unsafe { slice::from_raw_parts_mut(output, words) };
+    let scales = if scale.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(scale, pixels) })
+    };
+    let tables_opt = if tables.is_null() || top_slopes.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(tables, 3 * HDR_TABLE_LEN) })
+    };
+    let slopes_opt = if tables.is_null() || top_slopes.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(top_slopes, 3) })
+    };
+    let grades = if grade_offsets.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(grade_offsets, 3 * HDR_TABLE_LEN) })
+    };
+
+    let knee = crate::pixels::adaptive_knee(peak);
+    let shoulder_on = peak > 1.0 + 1e-9 && knee < 1.0 - 1e-9;
+
+    let apply = |(idx, result): (usize, &mut [u16])| {
+        let s = match scales {
+            Some(sc) => sc[idx] as f64,
+            None => 1.0,
+        };
+        let mut v = eval_hdr_pixel(&source[idx * 3..idx * 3 + 3], s, tables_opt, slopes_opt, grades);
+        if shoulder_on {
+            let m = v[0].max(v[1]).max(v[2]);
+            if m > knee {
+                let factor = crate::pixels::ratio_c1_shoulder(m, knee, peak) / m;
+                v[0] *= factor;
+                v[1] *= factor;
+                v[2] *= factor;
+            }
+        }
+        for ch in 0..3 {
+            let clamped = v[ch].clamp(0.0, 1.0);
+            result[ch] = (clamped * FS16_F64).round_ties_even() as u16;
+        }
+    };
+    if parallel::should_parallel(pixels) {
+        parallel::run(|| output.par_chunks_exact_mut(3).enumerate().for_each(apply));
+    } else {
+        output.chunks_exact_mut(3).enumerate().for_each(apply);
+    }
+    OK
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_core_version() -> u32 {
     // 2: the banding table gained width segments (2026-11-21).

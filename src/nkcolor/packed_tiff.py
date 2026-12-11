@@ -79,6 +79,7 @@ def pack_capture_tiff(
     app_metadata: Optional[Path] = None,
     *,
     progress: Optional[Callable[[float, str], None]] = None,
+    verified: bool = False,
 ) -> PackedTiff:
     """Copy one verified scanner capture into a one-image TIFF."""
     if native_formats.native_for(PACKED_TIFF) is None:
@@ -92,7 +93,8 @@ def pack_capture_tiff(
 
     if isinstance(capture, CaptureBundle):
         bundle = capture
-        bundle.verify()
+        if not verified:
+            bundle.verify()
     else:
         bundle = CaptureBundle.load(capture, verify=True)
     report(0.10, "verified evidence")

@@ -468,6 +468,213 @@ pub fn block_average(
     let _ = out_h;
 }
 
+/// Sequential single-pass multi-level block average over a strided u16 view.
+///
+/// Reads rows in strict file order (one strip at a time on the calling thread)
+/// so memmapped scans do one sequential disk pass without allocating a full
+/// copy in memory, while accumulating all requested `steps` in parallel.
+/// Produces the exact same `round_ratio_ties_even` sums as `block_average`.
+///
+/// # Safety
+///
+/// `source` must address `height` rows with `row_stride` and `pixel_stride`
+/// sample strides covering `width` pixels of `channels` samples each.
+pub unsafe fn block_average_pyramid(
+    source: *const u16,
+    width: usize,
+    height: usize,
+    channels: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    steps: &[usize],
+    outputs: &mut [&mut [u16]],
+) {
+    if steps.is_empty() || width == 0 || height == 0 || channels == 0 {
+        return;
+    }
+    let row_len = width * channels;
+    let strip_rows = ((16 * 1024 * 1024) / (row_len * 2).max(1)).clamp(16, 128);
+    let mut staged = vec![0u16; strip_rows * row_len];
+    let contiguous_pixels = pixel_stride == channels;
+    let contiguous_rows = contiguous_pixels && row_stride == row_len;
+
+    struct LevelState<'a> {
+        step: usize,
+        out_w: usize,
+        out_h: usize,
+        count: u64,
+        out_y: usize,
+        in_block: usize,
+        acc: Vec<u64>,
+        hbuf: Vec<u64>,
+        out: &'a mut [u16],
+    }
+
+    let mut states: Vec<LevelState<'_>> = steps
+        .iter()
+        .zip(outputs.iter_mut())
+        .map(|(&step, out)| {
+            let out_w = width / step;
+            let out_h = height / step;
+            LevelState {
+                step,
+                out_w,
+                out_h,
+                count: (step * step) as u64,
+                out_y: 0,
+                in_block: 0,
+                acc: vec![0u64; out_w * channels],
+                hbuf: vec![0u64; strip_rows * out_w * channels],
+                out: *out,
+            }
+        })
+        .collect();
+
+    let max_needed_row = states.iter().map(|s| s.out_h * s.step).max().unwrap_or(0);
+    let mut row = 0usize;
+    while row < max_needed_row {
+        let take = strip_rows.min(max_needed_row - row);
+        let active = &mut staged[..take * row_len];
+        // Strict sequential copy from source (memmap-friendly on Windows HDDs).
+        if contiguous_rows {
+            let slice = unsafe {
+                std::slice::from_raw_parts(source.add(row * row_stride), take * row_len)
+            };
+            active.copy_from_slice(slice);
+        } else if contiguous_pixels {
+            for r in 0..take {
+                let src_row = unsafe {
+                    std::slice::from_raw_parts(source.add((row + r) * row_stride), row_len)
+                };
+                active[r * row_len..(r + 1) * row_len].copy_from_slice(src_row);
+            }
+        } else if channels == 3 {
+            for r in 0..take {
+                let row_ptr = unsafe { source.add((row + r) * row_stride) };
+                let dst_row = &mut active[r * row_len..(r + 1) * row_len];
+                for (col, dst) in dst_row.chunks_exact_mut(3).enumerate() {
+                    let px = unsafe { row_ptr.add(col * pixel_stride) };
+                    dst[0] = unsafe { *px };
+                    dst[1] = unsafe { *px.add(1) };
+                    dst[2] = unsafe { *px.add(2) };
+                }
+            }
+        } else if channels == 1 {
+            for r in 0..take {
+                let row_ptr = unsafe { source.add((row + r) * row_stride) };
+                let dst_row = &mut active[r * row_len..(r + 1) * row_len];
+                for (col, dst) in dst_row.iter_mut().enumerate() {
+                    *dst = unsafe { *row_ptr.add(col * pixel_stride) };
+                }
+            }
+        } else {
+            for r in 0..take {
+                let row_ptr = unsafe { source.add((row + r) * row_stride) };
+                let dst_row = &mut active[r * row_len..(r + 1) * row_len];
+                for col in 0..width {
+                    let px = unsafe { row_ptr.add(col * pixel_stride) };
+                    for c in 0..channels {
+                        dst_row[col * channels + c] = unsafe { *px.add(c) };
+                    }
+                }
+            }
+        }
+
+        // Accumulate all levels in parallel from the hot RAM strip.
+        let strip_start = row;
+        let process_level = |state: &mut LevelState<'_>| {
+            let level_max = state.out_h * state.step;
+            if strip_start >= level_max {
+                return;
+            }
+            let level_take = take.min(level_max - strip_start);
+            let step = state.step;
+            let out_w = state.out_w;
+            let out_row_len = out_w * channels;
+            // Horizontally reduce each row in this strip into preallocated hbuf.
+            let reduce_row = |(src_row, hsums): (&[u16], &mut [u64])| {
+                if channels == 3 {
+                    for ox in 0..out_w {
+                        let mut s0 = 0u64;
+                        let mut s1 = 0u64;
+                        let mut s2 = 0u64;
+                        let base = ox * step * 3;
+                        for px in src_row[base..base + step * 3].chunks_exact(3) {
+                            s0 += px[0] as u64;
+                            s1 += px[1] as u64;
+                            s2 += px[2] as u64;
+                        }
+                        let dst = ox * 3;
+                        hsums[dst] = s0;
+                        hsums[dst + 1] = s1;
+                        hsums[dst + 2] = s2;
+                    }
+                } else if channels == 1 {
+                    for ox in 0..out_w {
+                        let mut s = 0u64;
+                        let base = ox * step;
+                        for &v in &src_row[base..base + step] {
+                            s += v as u64;
+                        }
+                        hsums[ox] = s;
+                    }
+                } else {
+                    hsums.fill(0);
+                    for ox in 0..out_w {
+                        let base = ox * step * channels;
+                        for x in 0..step {
+                            for c in 0..channels {
+                                hsums[ox * channels + c] += src_row[base + x * channels + c] as u64;
+                            }
+                        }
+                    }
+                }
+            };
+            let hslice = &mut state.hbuf[..level_take * out_row_len];
+            let sslice = &active[..level_take * row_len];
+            if parallel::should_parallel(level_take * row_len) {
+                parallel::run(|| {
+                    sslice
+                        .par_chunks_exact(row_len)
+                        .zip(hslice.par_chunks_exact_mut(out_row_len))
+                        .for_each(reduce_row);
+                });
+            } else {
+                sslice
+                    .chunks_exact(row_len)
+                    .zip(hslice.chunks_exact_mut(out_row_len))
+                    .for_each(reduce_row);
+            }
+            for hsums in hslice.chunks_exact(out_row_len) {
+                for (acc, &v) in state.acc.iter_mut().zip(hsums) {
+                    *acc += v;
+                }
+                state.in_block += 1;
+                if state.in_block == step {
+                    let dst = &mut state.out[state.out_y * out_row_len..(state.out_y + 1) * out_row_len];
+                    for (slot, sum) in dst.iter_mut().zip(state.acc.iter_mut()) {
+                        *slot = round_ratio_ties_even(*sum, state.count);
+                        *sum = 0;
+                    }
+                    state.in_block = 0;
+                    state.out_y += 1;
+                }
+            }
+        };
+
+        if states.len() > 1 && parallel::should_parallel(take * row_len) {
+            parallel::run(|| {
+                states.par_iter_mut().for_each(process_level);
+            });
+        } else {
+            for state in &mut states {
+                process_level(state);
+            }
+        }
+        row += take;
+    }
+}
+
 /// `sum / count` rounded half to even.
 fn round_ratio_ties_even(sum: u64, count: u64) -> u16 {
     let quotient = sum / count;

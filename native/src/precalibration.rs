@@ -23,17 +23,6 @@ pub struct Pixels {
 unsafe impl Send for Pixels {}
 unsafe impl Sync for Pixels {}
 
-impl Pixels {
-    #[inline]
-    fn get(&self, row: usize, column: usize, channel: usize) -> u16 {
-        unsafe {
-            *self
-                .data
-                .add(row * self.row_stride + column * self.pixel_stride + channel)
-        }
-    }
-}
-
 /// Rows of the scan read for each block of `scale_exposures`.
 const SCALE_BLOCK_ROWS: usize = 256;
 
@@ -51,27 +40,66 @@ pub fn scale_exposures(source: Pixels, factors: [f64; 3], output: &mut [u16]) {
     if line == 0 {
         return;
     }
-    let scale = |(values, out): (&[u16], &mut [u16])| {
-        for (index, (&value, slot)) in values.iter().zip(out.iter_mut()).enumerate() {
-            let scaled = (value as f64 * factors[index % 3]).round_ties_even();
-            *slot = scaled.clamp(0.0, 65535.0) as u16;
+    // Every input sample is a u16 (0..=65535), so a 65536-entry table per
+    // channel reproduces `(v as f64 * factor).round_ties_even().clamp(...)`
+    // bit for bit with zero per-pixel floating-point work.
+    let mut luts = [[0u16; 65536]; 3];
+    for c in 0..3 {
+        let factor = factors[c];
+        let table = &mut luts[c];
+        for (value, slot) in table.iter_mut().enumerate() {
+            *slot = (value as f64 * factor).round_ties_even().clamp(0.0, 65535.0) as u16;
+        }
+    }
+    let (lut0, lut1, lut2) = (&luts[0], &luts[1], &luts[2]);
+    let apply = |(values, out): (&[u16], &mut [u16])| {
+        for (src, dst) in values.chunks_exact(3).zip(out.chunks_exact_mut(3)) {
+            dst[0] = lut0[src[0] as usize];
+            dst[1] = lut1[src[1] as usize];
+            dst[2] = lut2[src[2] as usize];
         }
     };
-    let mut staged: Vec<u16> = Vec::with_capacity(line * SCALE_BLOCK_ROWS);
+    let contiguous_rows = source.pixel_stride == 3 && source.row_stride >= line;
+    let mut staged: Vec<u16> = vec![0u16; line * SCALE_BLOCK_ROWS];
     for (block, lines) in output.chunks_mut(line * SCALE_BLOCK_ROWS).enumerate() {
         let first = block * SCALE_BLOCK_ROWS;
-        staged.clear();
-        for row in first..first + lines.len() / line {
-            for column in 0..source.width {
-                for channel in 0..3 {
-                    staged.push(source.get(row, column, channel));
+        let rows = lines.len() / line;
+        let active = &mut staged[..rows * line];
+        // Copy in file order on the calling thread so memmapped files do
+        // sequential disk I/O rather than multi-thread random seeks.
+        if contiguous_rows && source.row_stride == line {
+            // SAFETY: caller validated source covers height * width * 3.
+            let slice = unsafe {
+                std::slice::from_raw_parts(source.data.add(first * source.row_stride), rows * line)
+            };
+            active.copy_from_slice(slice);
+        } else if contiguous_rows {
+            for r in 0..rows {
+                let row_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        source.data.add((first + r) * source.row_stride),
+                        line,
+                    )
+                };
+                active[r * line..(r + 1) * line].copy_from_slice(row_slice);
+            }
+        } else {
+            let pstride = source.pixel_stride;
+            for r in 0..rows {
+                let row_ptr = unsafe { source.data.add((first + r) * source.row_stride) };
+                let dst_row = &mut active[r * line..(r + 1) * line];
+                for (col, dst) in dst_row.chunks_exact_mut(3).enumerate() {
+                    let px = unsafe { row_ptr.add(col * pstride) };
+                    dst[0] = unsafe { *px };
+                    dst[1] = unsafe { *px.add(1) };
+                    dst[2] = unsafe { *px.add(2) };
                 }
             }
         }
-        if parallel::should_parallel(staged.len()) {
-            parallel::run(|| staged.par_chunks(line).zip(lines.par_chunks_mut(line)).for_each(scale));
+        if parallel::should_parallel(active.len()) {
+            parallel::run(|| active.par_chunks(line).zip(lines.par_chunks_mut(line)).for_each(apply));
         } else {
-            staged.chunks(line).zip(lines.chunks_mut(line)).for_each(scale);
+            active.chunks(line).zip(lines.chunks_mut(line)).for_each(apply);
         }
     }
 }

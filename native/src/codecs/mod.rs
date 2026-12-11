@@ -163,6 +163,67 @@ pub unsafe extern "C" fn nkcolor_block_average_u16(
     OK
 }
 
+/// Sequential single-pass multi-level block averages over a strided u16 view.
+///
+/// # Safety
+///
+/// `source` must address `height` rows with `row_stride` and `pixel_stride`
+/// sample strides covering `width` pixels of `channels` samples each. `steps`
+/// and `outputs` must each address `level_count` entries, with `outputs[i]`
+/// sized for `(height / steps[i]) * (width / steps[i]) * channels` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_block_average_pyramid_u16(
+    source: *const u16,
+    width: usize,
+    height: usize,
+    channels: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    level_count: usize,
+    steps: *const usize,
+    outputs: *const *mut u16,
+) -> i32 {
+    if source.is_null() || (level_count > 0 && (steps.is_null() || outputs.is_null())) {
+        return INVALID_POINTER;
+    }
+    if width == 0 || height == 0 || channels == 0 || pixel_stride < channels {
+        return 3;
+    }
+    if level_count == 0 {
+        return OK;
+    }
+    let step_slice = unsafe { slice::from_raw_parts(steps, level_count) };
+    let out_ptrs = unsafe { slice::from_raw_parts(outputs, level_count) };
+    let mut out_slices: Vec<&mut [u16]> = Vec::with_capacity(level_count);
+    for (&step, &ptr) in step_slice.iter().zip(out_ptrs.iter()) {
+        if ptr.is_null() {
+            return INVALID_POINTER;
+        }
+        if step == 0 || step > width || step > height {
+            return 3;
+        }
+        let out_w = width / step;
+        let out_h = height / step;
+        let Some(len) = out_w.checked_mul(out_h).and_then(|v| v.checked_mul(channels)) else {
+            return 3;
+        };
+        out_slices.push(unsafe { slice::from_raw_parts_mut(ptr, len) });
+    }
+    unsafe {
+        resize::block_average_pyramid(
+            source,
+            width,
+            height,
+            channels,
+            row_stride,
+            pixel_stride,
+            step_slice,
+            &mut out_slices,
+        );
+    }
+    OK
+}
+
 /// Encode an 8-bit RGB picture as a baseline JPEG file (libjpeg-turbo).
 ///
 /// `luma_h` and `luma_v` are the luma sampling factors: (1, 1) for 4:4:4,

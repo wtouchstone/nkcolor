@@ -461,6 +461,26 @@ def interpolate_characteristic(x: np.ndarray, y: np.ndarray, query):
     return float(value) if q.ndim == 0 else value
 
 
+def interpolate_characteristic_extrapolated(x: np.ndarray, y: np.ndarray, query):
+    """Evaluate the 32-point characteristic table, continuing linearly past
+    its top knot for highlight recovery instead of clamping flat."""
+    xp = np.asarray(x, dtype=np.float64).reshape(32)
+    yp = np.asarray(y, dtype=np.float64).reshape(32)
+    q = np.asarray(query, dtype=np.float64)
+    index = np.searchsorted(xp, q, side="right")
+    clipped = np.clip(index, 1, 31)
+    x0, x1 = xp[clipped - 1], xp[clipped]
+    y0, y1 = yp[clipped - 1], yp[clipped]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        value = y0 + (q - x0) * (y1 - y0) / (x1 - x0)
+    value = np.where(x1 == x0, y0, value)
+    top_dx = xp[-1] - xp[-4]
+    top_slope = (yp[-1] - yp[-4]) / top_dx if top_dx > 0.0 else 0.0
+    value = np.where(index >= 32, yp[-1] + (q - xp[-1]) * top_slope, value)
+    value = np.where(index == 0, yp[0], value)
+    return float(value) if q.ndim == 0 else value
+
+
 def _balance_offsets(
     low_difference: np.ndarray,
     high_difference: np.ndarray,
@@ -779,8 +799,8 @@ def build_unclipped_preoutput_table(
     )
     density = _CODE_DENSITY_AXIS.copy()
     density[0] = density[1]
-    curve = interpolate_characteristic(control_x, control_y, density + high_density)
-    return np.trunc(65535.0 * 10.0 ** ((top - curve) * (-1.0 / slope)))
+    curve = interpolate_characteristic_extrapolated(control_x, control_y, density + high_density)
+    return 65535.0 * 10.0 ** ((top - curve) * (-1.0 / slope))
 
 
 def _build_preoutput_tables_python(parameters: BuilderParameters) -> np.ndarray:

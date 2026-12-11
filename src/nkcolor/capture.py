@@ -180,6 +180,8 @@ class CaptureBundle:
     manifest: Dict[str, object]
     scan_source: Optional[Path] = field(default=None, repr=False, compare=False)
     scan_source_sha256: Optional[str] = field(default=None, repr=False, compare=False)
+    infrared_source: Optional[Path] = field(default=None, repr=False, compare=False)
+    infrared_source_sha256: Optional[str] = field(default=None, repr=False, compare=False)
     temporary: Optional[object] = field(default=None, repr=False, compare=False)
     packed_reader: Optional["PackedTiffReader"] = field(
         default=None, repr=False, compare=False
@@ -249,6 +251,12 @@ class CaptureBundle:
             and relative == scan.get("file")
         ):
             return self.scan_source
+        if (
+            self.infrared_source is not None
+            and isinstance(scan, dict)
+            and relative == scan.get("infrared_file")
+        ):
+            return self.infrared_source
         if (
             self.manifest.get("format") == PROJECT_FORMAT
             and isinstance(scan, dict)
@@ -330,6 +338,16 @@ class CaptureBundle:
                 if self.scan_source_sha256 != expected:
                     raise ValueError(f"capture file hash mismatch: {relative}")
                 continue
+            if (
+                self.infrared_source is not None
+                and isinstance(scan, dict)
+                and str(relative) == scan.get("infrared_file")
+            ):
+                if not self.infrared_source.is_file():
+                    raise FileNotFoundError(self.infrared_source)
+                if self.infrared_source_sha256 != expected:
+                    raise ValueError(f"capture file hash mismatch: {relative}")
+                continue
             path = self.path(str(relative))
             if not path.is_file():
                 raise FileNotFoundError(path)
@@ -355,6 +373,13 @@ class CaptureBundle:
                 ):
                     item["path"] = str(self.scan_source)
                     item["scan_source"] = True
+                elif (
+                    self.infrared_source is not None
+                    and isinstance(scan, dict)
+                    and str(relative) == scan.get("infrared_file")
+                ):
+                    item["path"] = str(self.infrared_source)
+                    item["prehashed"] = self.infrared_source_sha256
                 else:
                     try:
                         item["path"] = str(self.path(str(relative)))
@@ -416,14 +441,15 @@ def package_nkscan_frame(
         stored_scan_name = "scan.tiff"
     full_ir_source = source / f"{stem}_IR.tiff"
     full_ir_destination = destination / "infrared.tiff"
-    if full_ir_source.is_file():
+    has_ir = full_ir_source.is_file()
+    if has_ir and copy_scan:
         shutil.copy2(full_ir_source, full_ir_destination)
     record_destination = evidence_dir / "nkscan-meter.txt"
     shutil.copy2(record_source, record_destination)
 
     meter_passes = []
     copied = [record_destination]
-    if full_ir_destination.is_file():
+    if has_ir and copy_scan:
         copied.append(full_ir_destination)
     for pass_record in record["passes"]:
         number = int(pass_record["number"])
@@ -568,8 +594,10 @@ def package_nkscan_frame(
         manifest["scan"]["scanned_exposures"] = record["selected_exposures"]
     if project_scan_name is not None:
         manifest["scan"]["location"] = "project-root"
-    if full_ir_destination.is_file():
-        manifest["scan"]["infrared_file"] = str(full_ir_destination.relative_to(destination))
+    if has_ir:
+        manifest["scan"]["infrared_file"] = "infrared.tiff"
+        if not copy_scan:
+            manifest["evidence"].insert(1, "infrared.tiff")
     if dust is not None:
         manifest["dust"] = dust
     if banding is not None:
@@ -580,7 +608,10 @@ def package_nkscan_frame(
             (evidence_dir / "banding.json").relative_to(destination)
         )
     scan_digest = _sha256(full_source)
+    ir_digest = _sha256(full_ir_source) if (has_ir and not copy_scan) else None
     manifest["sha256"] = {stored_scan_name: scan_digest}
+    if ir_digest is not None:
+        manifest["sha256"]["infrared.tiff"] = ir_digest
     manifest["sha256"].update({
         str(path.relative_to(destination)): _sha256(path) for path in copied
     })
@@ -591,6 +622,8 @@ def package_nkscan_frame(
             manifest=manifest,
             scan_source=full_source.resolve(),
             scan_source_sha256=scan_digest,
+            infrared_source=full_ir_source.resolve() if has_ir else None,
+            infrared_source_sha256=ir_digest,
         )
         bundle.verify()
         return bundle

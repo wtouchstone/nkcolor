@@ -5,6 +5,7 @@ build/
 native/target/
 *.egg-info/
 __pycache__/
+*.pyc
 .pytest_cache/
 *.log
 scan.raw

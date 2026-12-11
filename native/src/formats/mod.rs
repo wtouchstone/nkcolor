@@ -304,11 +304,16 @@ fn dispatch(op: &str, request: &Request, progress: &mut dyn FnMut(f64, &str) -> 
                     Some(value) if !value.is_null() => Some(paths::value_to_path(value)?),
                     _ => None,
                 };
+                let prehashed = item
+                    .get(b"prehashed")
+                    .filter(|value| !value.is_null())
+                    .cloned();
                 items.push(capture::FolderItem {
                     relative: item.get(b"relative").cloned().unwrap_or(Value::Null),
                     expected: item.get(b"expected").cloned().unwrap_or(Value::Null),
                     path,
                     scan_source: item.get(b"scan_source").is_some_and(Value::truthy),
+                    prehashed,
                 });
             }
             let scan_hash = request.optional("scan_source_sha256").cloned().unwrap_or(Value::Null);

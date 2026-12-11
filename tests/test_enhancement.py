@@ -165,9 +165,10 @@ def test_disabled_enhancement_keeps_existing_render_paths_identical():
 
 
 def test_custom_highlight_recovery_kept_its_pixels():
-    values = np.linspace(0, 70000, 2000)
+    values = np.linspace(0.0, 2.0, 2000)
     assert alias_headroom(values) == moved_headroom(values)
-    assert moved_headroom(np.full(1000, 65535 * 2.0)) == 1.15
+    assert moved_headroom(np.full(1000, 2.0)) == pytest.approx(2.0)
+    assert moved_headroom(np.full(1000, 32.0)) == 16.0
 
 
 def test_measured_setter_curves_match_the_emulated_binary():

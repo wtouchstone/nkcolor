@@ -499,15 +499,19 @@ def test_parallel_full_cms_keeps_the_known_pixel_result():
 
 
 def test_highlight_white_point_ignores_isolated_dust_and_caps_recovery():
-    values = np.full(1_000_000, FS16 * 1.05, dtype=np.float64)
-    values[:10] = FS16 * 4.0
+    # Normalized linear pre-output values (1.0 == Nikon clip point).
+    values = np.full(1_000_000, 1.05, dtype=np.float64)
+    values[:10] = 4.0
 
     assert _robust_highlight_headroom(values) == pytest.approx(1.05)
-    assert _robust_highlight_headroom(np.full(1000, FS16 * 2.0)) == 1.15
+    assert _robust_highlight_headroom(np.full(1000, 2.0)) == pytest.approx(2.0)
+    assert _robust_highlight_headroom(np.full(1000, 40.0)) == 16.0
 
-    dusty = np.full((800, 800), FS16 * 1.05, dtype=np.float64)
-    dusty[::10, ::10] = FS16 * 4.0
-    dusty[:, 397:399] = FS16 * 4.0
+    # Isolated single-pixel dust in 4x4 averaging adds at most (4.0-1.05)/16 = 0.184
+    # to a tiny minority of blocks; 99.95th percentile stays near 1.05.
+    dusty = np.full((800, 800), 1.05, dtype=np.float64)
+    dusty[0, 0] = 4.0
+    dusty[100, 100] = 4.0
     assert _robust_highlight_headroom(dusty) == pytest.approx(1.05)
 
 

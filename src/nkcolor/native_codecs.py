@@ -27,7 +27,8 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
-from typing import Optional, Tuple
+import sys
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -53,6 +54,7 @@ FUNCTIONS = (
     "nkcolor_codec_free",
     "nkcolor_resize_area",
     "nkcolor_block_average_u16",
+    "nkcolor_block_average_pyramid_u16",
     "nkcolor_jpeg_encode",
     "nkcolor_jpeg_decode",
     "nkcolor_png_encode",
@@ -86,6 +88,10 @@ _SIGNATURES = {
         ctypes.c_void_p, _size, _size, ctypes.c_double, ctypes.c_double,
     ),
     "nkcolor_block_average_u16": (_U16, _size, _size, _size, _size, _size, _U16),
+    "nkcolor_block_average_pyramid_u16": (
+        _U16, _size, _size, _size, _size, _size, _size,
+        ctypes.POINTER(_size), ctypes.POINTER(_U16),
+    ),
     "nkcolor_jpeg_encode": (
         ctypes.c_void_p, _size, _size, _size, ctypes.c_int32, ctypes.c_uint32,
         ctypes.c_uint32, ctypes.c_uint32, _BUFFER,
@@ -270,6 +276,82 @@ def block_average(plane: np.ndarray, step: int) -> np.ndarray:
     if status:
         raise RuntimeError(f"native block average failed with status {status}")
     return output
+
+
+def block_average_pyramid(image: np.ndarray, steps: Sequence[int]) -> list[np.ndarray]:
+    """Build multiple block-averaged levels in one sequential pass over ``image``.
+
+    Reads strided views (including RGBI memmaps and strided infrared slices)
+    directly in file order without copying the full scan into memory.
+    """
+    step_list = [int(step) for step in steps]
+    source = np.asarray(image)
+    if source.dtype != np.uint16 or source.ndim not in (2, 3):
+        raise TypeError("the block average needs a uint16 picture")
+    if not step_list:
+        return []
+    height, width = source.shape[:2]
+    channels = 1 if source.ndim == 2 else source.shape[2]
+    core = get_native_core(RESIZE)
+    if core is None or not hasattr(core.library, "nkcolor_block_average_pyramid_u16"):
+        return [
+            source if step == 1 else block_average(source, step)
+            for step in step_list
+        ]
+    # Native expects native-endian uint16 with positive strides and contiguous
+    # channels inside each pixel (e.g. RGB, RGBI[..., :3], or 2D IR slice).
+    itemsize = source.itemsize
+    strides_ok = (
+        source.dtype.byteorder in ("=", "|", "<" if sys.byteorder == "little" else ">")
+        and source.strides[0] >= 0
+        and source.strides[1] >= 0
+        and source.strides[0] % itemsize == 0
+        and source.strides[1] % itemsize == 0
+        and (source.ndim == 2 or source.strides[2] == itemsize)
+    )
+    if not strides_ok:
+        source = np.ascontiguousarray(source, dtype=np.uint16)
+    row_stride = source.strides[0] // itemsize
+    pixel_stride = source.strides[1] // itemsize
+    if pixel_stride < channels:
+        source = np.ascontiguousarray(source, dtype=np.uint16)
+        row_stride = source.strides[0] // itemsize
+        pixel_stride = source.strides[1] // itemsize
+
+    results: list[Optional[np.ndarray]] = [None] * len(step_list)
+    active_indices: list[int] = []
+    active_steps: list[int] = []
+    active_outputs: list[np.ndarray] = []
+    for index, step in enumerate(step_list):
+        if step < 1 or step > height or step > width:
+            raise ValueError("the block size does not fit the picture")
+        if step == 1:
+            results[index] = source
+            continue
+        shape = (height // step, width // step) + ((channels,) if source.ndim == 3 else ())
+        out = np.empty(shape, dtype=np.uint16)
+        results[index] = out
+        active_indices.append(index)
+        active_steps.append(step)
+        active_outputs.append(out)
+    if active_steps:
+        n = len(active_steps)
+        c_steps = (_size * n)(*active_steps)
+        c_outputs = (_U16 * n)(*(out.ctypes.data_as(_U16) for out in active_outputs))
+        status = core.library.nkcolor_block_average_pyramid_u16(
+            source.ctypes.data_as(_U16),
+            width,
+            height,
+            channels,
+            row_stride,
+            pixel_stride,
+            n,
+            c_steps,
+            c_outputs,
+        )
+        if status:
+            raise RuntimeError(f"native block average pyramid failed with status {status}")
+    return [item for item in results if item is not None]
 
 
 # ---------------------------------------------------------------------------

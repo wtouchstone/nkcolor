@@ -34,9 +34,12 @@ DEE = register_step("dee", "Runs Nikon's Digital DEE.").name
 #: that lacks one.
 FUNCTIONS = (
     "nkcolor_rotate_bilinear",
+    "nkcolor_highlight_unclipped_rgb16",
     "nkcolor_highlight_render_rgb16",
     "nkcolor_highlight_samples_rgb16",
     "nkcolor_highlight_extend_tables",
+    "nkcolor_output_edit_hdr_samples_f32",
+    "nkcolor_output_edit_hdr_rgb16",
     "nkcolor_percentile_f64",
     "nkcolor_lch_rgb16",
     "nkcolor_numpy_sincos_f32",
@@ -50,6 +53,7 @@ _ssize = ctypes.c_ssize_t
 _f64 = ctypes.c_double
 _U8 = ctypes.POINTER(ctypes.c_uint8)
 _U16 = ctypes.POINTER(ctypes.c_uint16)
+_I32 = ctypes.POINTER(ctypes.c_int32)
 _F32 = ctypes.POINTER(ctypes.c_float)
 _F64 = ctypes.POINTER(ctypes.c_double)
 _SIZE = ctypes.POINTER(ctypes.c_size_t)
@@ -59,9 +63,12 @@ _SIGNATURES = {
         ctypes.c_void_p, _size, _size, _size, _size, _ssize, _ssize, _ssize,
         ctypes.c_void_p, _size, _size, _f64, _f64,
     ),
-    "nkcolor_highlight_render_rgb16": (_U16, _U16, _size, _F64, _size, _f64),
+    "nkcolor_highlight_unclipped_rgb16": (_U16, _U16, _F32, _size, _F64, _U16, _size, _U16),
+    "nkcolor_highlight_render_rgb16": (_U16, _U16, _size, _F64, _U16, _size, _f64, _U16),
     "nkcolor_highlight_samples_rgb16": (_U16, _size, _size, _F64, _size, _F64, _SIZE),
     "nkcolor_highlight_extend_tables": (_F64, _U16, _size, _f64, _f64, _F64),
+    "nkcolor_output_edit_hdr_samples_f32": (_U16, _F32, _size, _size, _F32, _F32, _I32, _F64, _SIZE),
+    "nkcolor_output_edit_hdr_rgb16": (_U16, _F32, _U16, _size, _F32, _F32, _I32, _f64),
     "nkcolor_percentile_f64": (_F64, _size, _f64, _F64),
     "nkcolor_lch_rgb16": (
         _U16, _U16, _size, _F64, _F64, _F64, _F64, _F32, _size, _F32, _size, _U16,
@@ -146,14 +153,118 @@ def _tables(tables: np.ndarray) -> np.ndarray:
     return value
 
 
-def highlight_render(core: NativeCore, codes: np.ndarray, tables: np.ndarray, headroom: float):
+def highlight_unclipped(
+    core: NativeCore,
+    codes: np.ndarray,
+    tables: np.ndarray,
+    rendered: np.ndarray,
+    output_lut: np.ndarray,
+):
     source, lookup = _codes(codes), _tables(tables)
+    rendered_u16 = np.ascontiguousarray(rendered, dtype=np.uint16)
+    if rendered_u16.shape != lookup.shape:
+        raise ValueError("the rendered tables must match the extended tables shape")
+    lut_u16 = np.ascontiguousarray(output_lut, dtype=np.uint16).reshape(-1)
+    if lut_u16.size != 65536:
+        raise ValueError("the recovery output LUT must have 65536 entries")
+    output = np.empty_like(source)
+    scale = np.empty(source.shape[:2], dtype=np.float32)
+    status = core.library.nkcolor_highlight_unclipped_rgb16(
+        _ptr(source, _U16), _ptr(output, _U16), _ptr(scale, _F32),
+        source.size // 3, _ptr(lookup, _F64), _ptr(rendered_u16, _U16),
+        lookup.shape[1], _ptr(lut_u16, _U16),
+    )
+    _check(status, "highlight unclipped render")
+    return output, scale
+
+
+def highlight_render(
+    core: NativeCore,
+    codes: np.ndarray,
+    tables: np.ndarray,
+    headroom: float,
+    rendered: np.ndarray,
+    output_lut: np.ndarray,
+):
+    source, lookup = _codes(codes), _tables(tables)
+    rendered_u16 = np.ascontiguousarray(rendered, dtype=np.uint16)
+    if rendered_u16.shape != lookup.shape:
+        raise ValueError("the rendered tables must match the extended tables shape")
+    lut_u16 = np.ascontiguousarray(output_lut, dtype=np.uint16).reshape(-1)
+    if lut_u16.size != 65536:
+        raise ValueError("the recovery output LUT must have 65536 entries")
     output = np.empty_like(source)
     status = core.library.nkcolor_highlight_render_rgb16(
         _ptr(source, _U16), _ptr(output, _U16), source.size // 3,
-        _ptr(lookup, _F64), lookup.shape[1], float(headroom),
+        _ptr(lookup, _F64), _ptr(rendered_u16, _U16), lookup.shape[1],
+        float(headroom), _ptr(lut_u16, _U16),
     )
     _check(status, "highlight recovery")
+    return output
+
+
+def output_edit_hdr_samples(
+    core: NativeCore,
+    source: np.ndarray,
+    scale: np.ndarray | None,
+    tables: np.ndarray | None,
+    top_slopes: np.ndarray | None,
+    grade_offsets: np.ndarray | None,
+) -> np.ndarray:
+    src = _codes(source)
+    height, width = src.shape[:2]
+    scale_arr = None if scale is None else np.ascontiguousarray(scale, dtype=np.float32)
+    if scale_arr is not None and scale_arr.shape != (height, width):
+        raise ValueError("highlight scale shape must match the image height and width")
+    tables_arr = None if tables is None else np.ascontiguousarray(tables, dtype=np.float32)
+    slopes_arr = None if top_slopes is None else np.ascontiguousarray(top_slopes, dtype=np.float32)
+    grades_arr = None if grade_offsets is None else np.ascontiguousarray(grade_offsets, dtype=np.int32)
+    output = np.empty(height * width, dtype=np.float64)
+    count = ctypes.c_size_t(0)
+    status = core.library.nkcolor_output_edit_hdr_samples_f32(
+        _ptr(src, _U16),
+        _ptr(scale_arr, _F32) if scale_arr is not None else ctypes.cast(0, _F32),
+        height,
+        width,
+        _ptr(tables_arr, _F32) if tables_arr is not None else ctypes.cast(0, _F32),
+        _ptr(slopes_arr, _F32) if slopes_arr is not None else ctypes.cast(0, _F32),
+        _ptr(grades_arr, _I32) if grades_arr is not None else ctypes.cast(0, _I32),
+        _ptr(output, _F64),
+        ctypes.byref(count),
+    )
+    _check(status, "output edit HDR samples")
+    return output[: count.value].copy()
+
+
+def output_edit_hdr_rgb16(
+    core: NativeCore,
+    source: np.ndarray,
+    scale: np.ndarray | None,
+    tables: np.ndarray | None,
+    top_slopes: np.ndarray | None,
+    grade_offsets: np.ndarray | None,
+    peak: float,
+) -> np.ndarray:
+    src = _codes(source)
+    height, width = src.shape[:2]
+    scale_arr = None if scale is None else np.ascontiguousarray(scale, dtype=np.float32)
+    if scale_arr is not None and scale_arr.shape != (height, width):
+        raise ValueError("highlight scale shape must match the image height and width")
+    tables_arr = None if tables is None else np.ascontiguousarray(tables, dtype=np.float32)
+    slopes_arr = None if top_slopes is None else np.ascontiguousarray(top_slopes, dtype=np.float32)
+    grades_arr = None if grade_offsets is None else np.ascontiguousarray(grade_offsets, dtype=np.int32)
+    output = np.empty_like(src)
+    status = core.library.nkcolor_output_edit_hdr_rgb16(
+        _ptr(src, _U16),
+        _ptr(scale_arr, _F32) if scale_arr is not None else ctypes.cast(0, _F32),
+        _ptr(output, _U16),
+        height * width,
+        _ptr(tables_arr, _F32) if tables_arr is not None else ctypes.cast(0, _F32),
+        _ptr(slopes_arr, _F32) if slopes_arr is not None else ctypes.cast(0, _F32),
+        _ptr(grades_arr, _I32) if grades_arr is not None else ctypes.cast(0, _I32),
+        float(peak),
+    )
+    _check(status, "output edit HDR")
     return output
 
 

@@ -82,7 +82,8 @@ def test_recover_matches_reference(native, seed):
 
 
 def test_recover_rounds_halves_to_even(native):
-    tables = np.tile(np.array([0.5, 1.5, 2.5, -3.0, 65534.5, 65535.5, 1e9], np.float64), (3, 1))
+    # Normalized linear pre-output values (1.0 == 65535); headroom=1.0 is identity
+    tables = np.tile(np.array([0.5 / 65535.0, 1.5 / 65535.0, 2.5 / 65535.0, -3.0, 65534.5 / 65535.0, 65535.5 / 65535.0, 10.0], np.float64), (3, 1))
     codes = np.arange(7, dtype=np.uint16)[None, :, None].repeat(3, axis=2)
     expected = reference(custom_recovery.recover, codes, tables, 1.0)
     np.testing.assert_array_equal(custom_recovery.recover(codes, tables, 1.0), expected)
@@ -91,7 +92,14 @@ def test_recover_rounds_halves_to_even(native):
 
 def test_recover_refuses_a_code_outside_the_table(native):
     with pytest.raises(ValueError):
-        native_pixels.highlight_render(native, np.full((1, 1, 3), 9, np.uint16), np.zeros((3, 4)), 1.0)
+        native_pixels.highlight_render(
+            native,
+            np.full((1, 1, 3), 9, np.uint16),
+            np.zeros((3, 4), np.float64),
+            1.0,
+            np.zeros((3, 4), np.uint16),
+            np.arange(65536, dtype=np.uint16),
+        )
 
 
 @pytest.mark.parametrize("seed", range(12))

@@ -931,6 +931,40 @@ class NativeCore:
             raise RuntimeError(f"native output edit failed with status {status}")
         return output
 
+    def output_edit_hdr_samples(
+        self,
+        image: np.ndarray,
+        scale: Optional[np.ndarray],
+        tables: Optional[np.ndarray],
+        top_slopes: Optional[np.ndarray],
+        grade_offsets: Optional[np.ndarray],
+    ) -> np.ndarray:
+        from . import native_pixels
+
+        return native_pixels.output_edit_hdr_samples(
+            self, image, scale, tables, top_slopes, grade_offsets
+        )
+
+    def output_edit_hdr_rgb16(
+        self,
+        image: np.ndarray,
+        scale: Optional[np.ndarray],
+        tables: Optional[np.ndarray],
+        top_slopes: Optional[np.ndarray],
+        grade_offsets: Optional[np.ndarray],
+        peak: float,
+    ) -> np.ndarray:
+        from . import native_pixels
+
+        return native_pixels.output_edit_hdr_rgb16(
+            self, image, scale, tables, top_slopes, grade_offsets, peak
+        )
+
+    def percentile(self, values: np.ndarray, q: float) -> float:
+        from . import native_pixels
+
+        return native_pixels.percentile(self, values, q)
+
     def rgb16_to_rgb8(self, image: np.ndarray) -> np.ndarray:
         source = _in_memory(image)
         output = np.empty(source.shape, dtype=np.uint8)

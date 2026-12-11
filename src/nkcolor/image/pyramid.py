@@ -6,6 +6,7 @@ from typing import Dict, Mapping
 
 import numpy as np
 
+from nkcolor import native_codecs
 from nkcolor.native_core import get_native_core
 
 
@@ -42,5 +43,15 @@ def block_average(image: np.ndarray, target: int) -> np.ndarray:
 def build_pyramid(
     image: np.ndarray, targets: Mapping[str, int]
 ) -> Dict[str, np.ndarray]:
-    """Build named reductions directly from one source image."""
-    return {name: block_average(image, target) for name, target in targets.items()}
+    """Build named reductions directly from one source image in one sequential pass."""
+    if not targets:
+        return {}
+    names = list(targets.keys())
+    steps = [_step_for_target(image, targets[name]) for name in names]
+    if get_native_core("preview_sizes") is not None and get_native_core(native_codecs.RESIZE) is not None:
+        try:
+            levels = native_codecs.block_average_pyramid(image, steps)
+            return dict(zip(names, levels))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return {name: block_average(image, targets[name]) for name in names}

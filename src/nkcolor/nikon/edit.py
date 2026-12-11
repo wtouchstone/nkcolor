@@ -67,6 +67,7 @@ from .precalibration import (
     PrecalibrationSettings,
     ShadowRolloff,
     correct_linear,
+    native_precalibration,
 )
 from .profiles import CHANNELS, FS16, MONOCHROME_NEGATIVE, NEGATIVE
 
@@ -108,21 +109,17 @@ class _PreviewSources(dict):
 def _infrared_pyramid(
     image: np.ndarray, targets: Mapping[str, int]
 ) -> Dict[str, np.ndarray]:
-    """Build reduced infrared planes without a three-channel temporary."""
+    """Build reduced infrared planes in one sequential pass without full copies."""
     plane = np.asarray(image)
     if plane.dtype != np.uint16 or plane.ndim != 2:
         raise TypeError("the infrared source must be an H by W uint16 image")
+    if not targets:
+        return {}
     height, width = plane.shape
-    result = {}
-    for name, target in targets.items():
-        step = max(1, int(round(max(height, width) / float(target))))
-        if step == 1:
-            result[name] = plane
-            continue
-        # The rounded block mean, in the native library (exact; the
-        # reference is ``nkcolor.codecs_reference.block_average``).
-        result[name] = native_codecs.block_average(plane, step)
-    return result
+    names = list(targets.keys())
+    steps = [max(1, int(round(max(height, width) / float(targets[name])))) for name in names]
+    levels = native_codecs.block_average_pyramid(plane, steps)
+    return dict(zip(names, levels))
 
 
 def _clean_rgb_ir(
@@ -354,6 +351,7 @@ class BrowserRenderModel:
     rolloff: Optional[ShadowRolloff] = None
     extended: Optional[np.ndarray] = None
     headroom: float = 1.0
+    output_lut: Optional[np.ndarray] = None
 
 
 class NikonEditSession:
@@ -396,6 +394,7 @@ class NikonEditSession:
         self._full_source_path = self.bundle.path(scan["file"])
         self._full_source = None
         self._full_infrared = None
+        self._source_lock = threading.RLock()
         self._headroom_grid = None if headroom_source is None else headroom_source
         self.infrared_sources: Dict[str, np.ndarray] = {}
         self._cleaned_sources: Dict[Tuple[str, str], Tuple[np.ndarray, int]] = {}
@@ -530,28 +529,39 @@ class NikonEditSession:
         """Create the temporary linear meter view only when a caller requests it."""
         return self.meter_pixels.astype(np.float32) / FS16
 
+    def _lock(self) -> threading.RLock:
+        lock = getattr(self, "_source_lock", None)
+        if lock is None:
+            lock = self._source_lock = threading.RLock()
+        return lock
+
     @property
     def full_source(self) -> np.ndarray:
         """Load full scan pixels only when full-detail work needs them."""
-        if self._full_source is None:
-            with trace_hooks.span("scan.read-full", transform=self._raw_transform is not None) as traced:
-                self._full_source = self._read_full_source()
-                traced["mb"] = round(self._full_source.nbytes / 1048576.0, 1)
+        with self._lock():
             source = self._full_source
-            self.full_source_shape = tuple(source.shape)
-        return self._full_source
+            if source is None:
+                with trace_hooks.span("scan.read-full", transform=self._raw_transform is not None) as traced:
+                    source = self._read_full_source()
+                    traced["mb"] = round(source.nbytes / 1048576.0, 1)
+                self._full_source = source
+                self.full_source_shape = tuple(source.shape)
+            return source
 
     @property
     def full_infrared(self) -> Optional[np.ndarray]:
         """Load the packed infrared plane only when dust removal needs it."""
         if not self.infrared_available:
             return None
-        if self._full_infrared is None:
-            pixels = self._read_full_pixels()
-            self._full_infrared = pixels[..., 3]
-            if self._full_source is None:
-                self._full_source = self._prepared_rgb(pixels[..., :3])
-        return self._full_infrared
+        with self._lock():
+            infrared = self._full_infrared
+            if infrared is None:
+                pixels = self._read_full_pixels()
+                infrared = pixels[..., 3]
+                self._full_infrared = infrared
+                if self._full_source is None:
+                    self._full_source = self._prepared_rgb(pixels[..., :3])
+            return infrared
 
     def _read_full_pixels(self) -> np.ndarray:
         """Map the packed RGB or RGBI image from disk."""
@@ -622,8 +632,9 @@ class NikonEditSession:
 
     @full_source.setter
     def full_source(self, source: np.ndarray) -> None:
-        self._full_source = source
-        self.full_source_shape = tuple(source.shape)
+        with self._lock():
+            self._full_source = source
+            self.full_source_shape = tuple(source.shape)
 
     def release_full_source(self, *, transformed: bool = False) -> None:
         """Release full scan pixels after reusable preview sources exist.
@@ -634,8 +645,9 @@ class NikonEditSession:
         """
         if self._raw_transform is not None and not transformed:
             return
-        self._full_source = None
-        self._full_infrared = None
+        with self._lock():
+            self._full_source = None
+            self._full_infrared = None
 
     def _preview_infrared(self, quality: str) -> np.ndarray:
         infrared = self.infrared_sources.get(quality)
@@ -659,8 +671,11 @@ class NikonEditSession:
         if not self.infrared_available:
             raise ValueError("this packed TIFF has no infrared channel")
         key = (quality, settings.infrared_dust)
-        if quality != "full" and key in self._cleaned_sources:
-            return self._cleaned_sources[key][0]
+        if quality != "full":
+            with self._lock():
+                cached = self._cleaned_sources.get(key)
+            if cached is not None:
+                return cached[0]
         infrared = self.full_infrared if quality == "full" else self._preview_infrared(quality)
         scale = max(source.shape[:2]) / max(1, max(self.full_source_shape[:2]))
         dpi = max(1, int(round(self.scan_dpi * scale)))
@@ -672,7 +687,8 @@ class NikonEditSession:
             settings.infrared_dust,
         )
         if quality != "full":
-            self._cleaned_sources[key] = cleaned
+            with self._lock():
+                self._cleaned_sources[key] = cleaned
         return cleaned[0]
 
     @staticmethod
@@ -681,12 +697,13 @@ class NikonEditSession:
 
     def set_roll_conversion(self, conversion: Optional[roll_negative.RollConversion]) -> None:
         """Replace the roll film base and process correction, and drop converted state."""
-        self.roll_conversion = conversion
-        self._light_variant = None
-        self._ls5000_builders = {}
-        self._absolute_density_bounds = None
-        # The highlight white point is measured on the converted pixels
-        self.highlight_recovery_cache = NikonBuildCache(capacity=4)
+        with self._lock():
+            self.roll_conversion = conversion
+            self._light_variant = None
+            self._ls5000_builders = {}
+            self._absolute_density_bounds = None
+            # The highlight white point is measured on the converted pixels
+            self.highlight_recovery_cache = NikonBuildCache(capacity=4)
 
     def _film_base_density(self) -> Tuple[np.ndarray, str]:
         """Film base as -log10(linear) in this scan's exposure coordinate.
@@ -909,15 +926,16 @@ class NikonEditSession:
         )
         if mode == ls5000_black.OFF:
             return base
-        builders = getattr(self, "_ls5000_builders", None)
-        if builders is None:
-            builders = self._ls5000_builders = {}
-        key = (id(base), mode)
-        cached = builders.get(key)
-        if cached is None or cached[0] is not base:
-            cached = (base, ls5000_black.precalibration_builder(base.context, mode))
-            builders[key] = cached
-        return cached[1]
+        with self._lock():
+            builders = getattr(self, "_ls5000_builders", None)
+            if builders is None:
+                builders = self._ls5000_builders = {}
+            key = (id(base), mode)
+            cached = builders.get(key)
+            if cached is None or cached[0] is not base:
+                cached = (base, ls5000_black.precalibration_builder(base.context, mode))
+                builders[key] = cached
+            return cached[1]
 
     def analysis_rectangle(self, settings: EditSettings) -> Tuple[int, int, int, int]:
         """Return the selected meter rectangle in Nikon's inclusive coordinates."""
@@ -1001,12 +1019,15 @@ class NikonEditSession:
         """
         model = self._build(settings)
         variant = self.light_variant()
+        renderer = self.renderer_for(settings)
         extended = None
+        output_lut = None
         headroom = 1.0
         if settings.highlight_recovery:
             if recovery_bounds is None:
                 raise ValueError("a browser render with highlight recovery needs its bounds")
-            extended = self._extended_gamma_tables(model)
+            extended = renderer.extended_tables(model)
+            output_lut = renderer.recovery_output_lut()
             headroom = self._cached_highlight_headroom(
                 settings,
                 model.selected_exposures,
@@ -1016,16 +1037,18 @@ class NikonEditSession:
             )
         return BrowserRenderModel(
             model=model,
-            span=np.asarray(self.renderer_for(settings).context.span),
+            span=np.asarray(renderer.context.span),
             source_tables=None if variant is None else variant.source_tables,
             rolloff=model.rolloff if settings.shadow_rolloff else None,
             extended=extended,
             headroom=float(headroom),
+            output_lut=output_lut,
         )
 
-    def _extended_gamma_tables(self, model) -> np.ndarray:
-        """Return the optional recovery tables from the shared Nikon renderer."""
-        return self.nikon_renderer.extended_tables(model)
+    def _extended_gamma_tables(self, model, settings: Optional[EditSettings] = None) -> np.ndarray:
+        """Return the optional recovery tables from the active Nikon renderer."""
+        renderer = self.nikon_renderer if settings is None else self.renderer_for(settings)
+        return renderer.extended_tables(model)
 
     def _corrected_codes(
         self,
@@ -1044,6 +1067,31 @@ class NikonEditSession:
             return native_core.scale_scan_codes(
                 source, source_scale, exposure_ratio, self.native_max
             )
+        precalibration = native_precalibration()
+        if precalibration is not None:
+            variant = self.light_variant() if hasattr(self, "_light_variant") else None
+            rolloff = None
+            if settings.shadow_rolloff:
+                assets = self.precalibration_builder.assets
+                rolloff = ShadowRolloff.for_frame(
+                    assets.master,
+                    assets.templates,
+                    final_reference,
+                    selected,
+                    self.frame_context.startup_exposures,
+                )
+            span = self.span if variant is None else variant.context.span
+            correction = precalibration.correction_arguments(
+                PrecalibrationSettings.from_value(settings),
+                final_reference,
+                span,
+                self.native_bits,
+                rolloff,
+            )
+            if correction is not None:
+                return precalibration.corrected_codes(
+                    source, correction, source_scale, exposure_ratio, self.native_max
+                )
         native = source.astype(np.float32) * source_scale
         native *= exposure_ratio.reshape(1, 1, 3)
         codes = np.clip(np.floor(native), 0, self.native_max).astype(np.uint16)
@@ -1166,6 +1214,48 @@ class NikonEditSession:
         )
         return float(value)
 
+    @property
+    def full_pixels_retained(self) -> bool:
+        """Whether the full-resolution scan array is currently kept in memory."""
+        return self._full_source is not None
+
+    def build_model(self, settings: EditSettings):
+        """Return the cached Nikon frame setup model for ``settings``."""
+        return self._build(settings)
+
+    def render_inversion_source(
+        self,
+        source: np.ndarray,
+        settings: EditSettings,
+        recovery_bounds=None,
+    ):
+        """Render one scan array through the Nikon inversion stage."""
+        return self._render_inversion(source, settings, recovery_bounds=recovery_bounds)
+
+    def _render_inversion_unclipped(
+        self,
+        source: np.ndarray,
+        settings: EditSettings,
+    ):
+        """Render inversion into chroma-preserving in-gamut RGB16 plus a
+        per-pixel display-space highlight scale (`float32`) when
+        ``settings.highlight_recovery`` is True (else ``scale`` is None)."""
+        model = self._build(settings)
+        parameters, preoutput, tables = model
+        renderer = self.renderer_for(settings)
+        corrected_codes = renderer.corrected_codes(self.light_source(source, settings), model)
+        if settings.highlight_recovery:
+            extended = renderer.extended_tables(model)
+            output, scale = custom_recovery.recover_unclipped(
+                corrected_codes,
+                extended,
+                model.rendered_tables,
+                renderer.recovery_output_lut(),
+            )
+            return output, scale, parameters, preoutput, tables
+        output = renderer.apply_tables(corrected_codes, model)
+        return output, None, parameters, preoutput, tables
+
     def _render_inversion(
         self,
         source: np.ndarray,
@@ -1179,14 +1269,20 @@ class NikonEditSession:
         renderer = self.renderer_for(settings)
         corrected_codes = renderer.corrected_codes(self.light_source(source, settings), model)
         if settings.highlight_recovery:
-            extended = self._extended_gamma_tables(model)
+            extended = renderer.extended_tables(model)
             if recovery_bounds is None:
                 headroom = custom_recovery.codes_headroom(corrected_codes, extended)
             else:
                 headroom = self._cached_highlight_headroom(
                     settings, selected, final_reference, extended, recovery_bounds
                 )
-            output = custom_recovery.recover(corrected_codes, extended, headroom)
+            output = custom_recovery.recover(
+                corrected_codes,
+                extended,
+                headroom,
+                model.rendered_tables,
+                renderer.recovery_output_lut(),
+            )
         else:
             output = renderer.apply_tables(corrected_codes, model)
         return output, parameters, preoutput, tables
@@ -1249,6 +1345,60 @@ class NikonEditSession:
         enhancement_ms = (perf_counter() - enhancement_started) * 1000.0
         output = self.apply_cms_stage(output, settings)
         return output, parameters, preoutput, tables, enhancement_ms
+
+    def render_preview_inversion_with_scale(
+        self,
+        settings: EditSettings,
+        quality: str = "editor",
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
+        """Render through inversion and stop before enhancement, keeping
+        unclipped display-space highlight scale (`float32` or None) so the
+        caller can apply one single shoulder after output edits."""
+        if quality not in self.sources:
+            raise ValueError("unknown preview quality")
+        started = perf_counter()
+        output, scale, parameters, _preoutput, _tables = self._render_inversion_unclipped(
+            self.source_for(settings, quality), settings
+        )
+        return output, scale, {
+            "quality": quality,
+            "render_ms": (perf_counter() - started) * 1000.0,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "cms": False,
+            "enhancement": [],
+            "enhancement_ms": 0.0,
+        }
+
+    def render_post_cms_with_scale(
+        self,
+        settings: EditSettings,
+        quality: str = "draft",
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
+        """Render one preview through Nikon CMS, keeping unclipped display-space
+        highlight scale (`float32` or None) for single post-output recovery."""
+        if quality not in self.sources:
+            raise ValueError("unknown preview quality")
+        started = perf_counter()
+        output, scale, parameters, _preoutput, tables = self._render_inversion_unclipped(
+            self.source_for(settings, quality), settings
+        )
+        enhancement_started = perf_counter()
+        output = self.apply_drag_stage(output, settings)
+        output = self.apply_dee_stage(output, settings)
+        enhancement_ms = (perf_counter() - enhancement_started) * 1000.0
+        output = self.apply_cms_stage(output, settings)
+        elapsed = (perf_counter() - started) * 1000.0
+        return output, scale, {
+            "quality": quality,
+            "render_ms": elapsed,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "table_words_changed": int(np.count_nonzero(tables)),
+            "cms": self.cms_on(settings),
+            "enhancement": list(settings.enhancement.active_names()),
+            "enhancement_ms": enhancement_ms,
+        }
 
     def render_preview_inversion(
         self,
@@ -1382,7 +1532,9 @@ class NikonEditSession:
         build_ms = (perf_counter() - started) * 1000.0
         selected = model.selected_exposures
         final_reference = model.final_reference
+        renderer = self.renderer_for(settings)
         extended = None
+        output_lut = None
         headroom = 1.0
         source_started = perf_counter()
         full_source = self.source_for(settings, "full")
@@ -1391,7 +1543,8 @@ class NikonEditSession:
         if settings.highlight_recovery:
             if progress:
                 progress("finding highlight white point", 0.0)
-            extended = self._extended_gamma_tables(model)
+            extended = renderer.extended_tables(model)
+            output_lut = renderer.recovery_output_lut()
             headroom = self._cached_highlight_headroom(
                 settings, selected, final_reference, extended, recovery_bounds, full_source
             )
@@ -1407,11 +1560,17 @@ class NikonEditSession:
             read_stop = min(height, row + tile_rows)
             source = self.light_source(full_source[read_start:read_stop], settings)
             stage_started = perf_counter()
-            corrected_codes = self.renderer_for(settings).corrected_codes(source, model)
+            corrected_codes = renderer.corrected_codes(source, model)
             if extended is not None:
-                rendered = custom_recovery.recover(corrected_codes, extended, headroom)
+                rendered = custom_recovery.recover(
+                    corrected_codes,
+                    extended,
+                    headroom,
+                    model.rendered_tables,
+                    output_lut,
+                )
             else:
-                rendered = self.renderer_for(settings).apply_tables(corrected_codes, model)
+                rendered = renderer.apply_tables(corrected_codes, model)
             inversion_ms += (perf_counter() - stage_started) * 1000.0
             output[row:read_stop] = rendered
             if progress and (row_index % 4 == 0 or row_index + 1 == len(rows)):
@@ -1537,6 +1696,98 @@ class NikonEditSession:
                     if progress and (row_index % 2 == 0 or row_index + 1 == len(rows)):
                         progress("applying Nikon CMS", (row_index + 1) / len(rows))
         return output, {"cms": (perf_counter() - stage_started) * 1000.0}, cms_workers
+
+    def render_full_inversion_with_scale(
+        self,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        progress=None,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
+        """Render full-resolution inversion keeping unclipped highlight scale
+        (`float32` or None) for single post-output highlight recovery."""
+        started = perf_counter()
+        if progress:
+            progress("building Nikon tables", 0.0)
+        model = self._build(settings)
+        parameters, _preoutput, _tables = model
+        build_ms = (perf_counter() - started) * 1000.0
+        renderer = self.renderer_for(settings)
+        extended = renderer.extended_tables(model) if settings.highlight_recovery else None
+        output_lut = renderer.recovery_output_lut() if settings.highlight_recovery else None
+        source_started = perf_counter()
+        full_source = self.source_for(settings, "full")
+        source_ms = (perf_counter() - source_started) * 1000.0
+        output = np.empty(full_source.shape, dtype=np.uint16)
+        scale_map = (
+            np.empty(full_source.shape[:2], dtype=np.float32)
+            if settings.highlight_recovery
+            else None
+        )
+        inversion_ms = 0.0
+        height = full_source.shape[0]
+        rows = list(range(0, height, tile_rows))
+        if progress:
+            progress("inverting pixels", 0.0)
+        for row_index, row in enumerate(rows):
+            read_stop = min(height, row + tile_rows)
+            source = self.light_source(full_source[row:read_stop], settings)
+            stage_started = perf_counter()
+            corrected_codes = renderer.corrected_codes(source, model)
+            if extended is not None:
+                rendered, band_scale = custom_recovery.recover_unclipped(
+                    corrected_codes,
+                    extended,
+                    model.rendered_tables,
+                    output_lut,
+                )
+                scale_map[row:read_stop] = band_scale
+            else:
+                rendered = renderer.apply_tables(corrected_codes, model)
+            inversion_ms += (perf_counter() - stage_started) * 1000.0
+            output[row:read_stop] = rendered
+            if progress and (row_index % 4 == 0 or row_index + 1 == len(rows)):
+                progress("inverting pixels", (row_index + 1) / len(rows))
+        return output, scale_map, {
+            "quality": "full-16-bit",
+            "render_ms": (perf_counter() - started) * 1000.0,
+            "shape": list(output.shape),
+            "final_exposures": [int(value) for value in parameters.final_exposures],
+            "highlight_recovery": settings.highlight_recovery,
+            "highlight_white_percentile": HIGHLIGHT_WHITE_PERCENTILE,
+            "highlight_block_size": HIGHLIGHT_BLOCK_SIZE,
+            "highlight_headroom_limit": MAX_HIGHLIGHT_HEADROOM,
+            "timings_ms": {
+                "builder": build_ms,
+                "source": source_ms,
+                "inversion": inversion_ms,
+            },
+        }
+
+    def render_full_base_with_scale(
+        self,
+        settings: EditSettings,
+        tile_rows: int = 512,
+        progress=None,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
+        """Render the Nikon pipeline at full resolution, keeping unclipped
+        display-space highlight scale (`float32` or None) for single
+        post-output highlight recovery."""
+        started = perf_counter()
+        output, scale_map, metadata = self.render_full_inversion_with_scale(
+            settings, tile_rows=tile_rows, progress=progress
+        )
+        output, enhancement_timings = self.apply_full_enhancements(
+            output, settings, tile_rows=tile_rows, progress=progress, in_place=True
+        )
+        output, cms_timings, cms_workers = self.apply_full_cms(
+            output, settings, tile_rows=tile_rows, progress=progress, in_place=True
+        )
+        if progress:
+            progress("complete", 1.0)
+        return output, scale_map, full_base_metadata(
+            metadata, settings, enhancement_timings, cms_timings, cms_workers,
+            render_ms=(perf_counter() - started) * 1000.0,
+        )
 
     def render_full_base(
         self,
