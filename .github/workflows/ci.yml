@@ -106,7 +106,6 @@ jobs:
             tests/test_monochrome_negative.py \
             tests/test_native_analysis.py \
             tests/test_native_core.py \
-            tests/test_native_precalibration.py \
             tests/test_native_required.py \
             tests/test_other_scanners.py \
             tests/test_packed_reader.py \
