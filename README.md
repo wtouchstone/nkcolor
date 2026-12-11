@@ -46,3 +46,11 @@ What nkcolor adds:
 More: `docs/architecture.md` (components, nkscan), `docs/rust-core.md`,
 `docs/capture-format.md`, `docs/emulation.md`, and the workspace
 `docs/NIKON-RECONSTRUCTION.md`.
+
+## Acknowledgements
+
+- **[nkscan](https://github.com/activexray/nkscan)** by activexray (MIT / Apache-2.0) — the Nikon Coolscan scanner driver and capture source used alongside `nkcolor`.
+- **Native image and compute libraries (`native/`):** [libwebp](https://chromium.googlesource.com/webm/libwebp) 1.6.0 (`native/third_party/libwebp/`, BSD-3-Clause), [zlib](https://zlib.net/) (`libz-sys`), [libdeflate](https://github.com/ebiggers/libdeflate) (`libdeflate-sys`), [Zstandard](https://facebook.github.io/zstd/) (`zstd-sys`), `miniz_oxide`, [wgpu](https://wgpu.rs/), `rayon`, and `sha2`.
+- **Python libraries:** [NumPy](https://numpy.org/) and [tifffile](https://github.com/cgohlke/tifffile) by Christoph Gohlke.
+- **Nikon data files:** Bundled Nikon Scan lookup tables and colour-management profiles (`src/nkcolor/assets/nikon/`) belong to Nikon Corporation and are not covered by the MIT licence in `LICENSE`.
+

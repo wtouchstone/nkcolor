@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach assets to (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Tag matches package version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compare tag with pyproject.toml and native/Cargo.toml
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib, sys
+          tag = os.environ["RELEASE_TAG"].lstrip("v")
+          py = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("pyproject.toml").read_text(), re.M)
+          rs = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("native/Cargo.toml").read_text(), re.M)
+          py_ver = py.group(1) if py else ""
+          rs_ver = rs.group(1) if rs else ""
+          print(f"tag={tag} pyproject.toml={py_ver} native/Cargo.toml={rs_ver}")
+          if py_ver != tag or rs_ver != tag:
+              print(f"::error::tag v{tag} does not match pyproject.toml ({py_ver}) and native/Cargo.toml ({rs_ver})")
+              sys.exit(1)
+          PY
+
+  wheels:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            lib_name: libnkcolor_native.so
+            plat_tag: manylinux_2_35_x86_64
+            archive_ext: tar.gz
+            smoke_test: true
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib_name: nkcolor_native.dll
+            plat_tag: win_amd64
+            archive_ext: zip
+            smoke_test: true
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            lib_name: libnkcolor_native.dylib
+            plat_tag: macosx_11_0_arm64
+            archive_ext: tar.gz
+            smoke_test: true
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+            lib_name: libnkcolor_native.dylib
+            plat_tag: macosx_11_0_x86_64
+            archive_ext: tar.gz
+            smoke_test: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: ${{ matrix.target }}
+
+      - name: Build native library
+        working-directory: native
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package platform wheel and native library archive
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          PLAT_TAG: ${{ matrix.plat_tag }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build wheel
+          mkdir -p src/nkcolor/_native dist release-assets
+          cp "native/target/${TARGET}/release/${LIB_NAME}" "src/nkcolor/_native/${LIB_NAME}"
+          python -m build --wheel --outdir dist
+          python -m wheel tags --remove --platform-tag "${PLAT_TAG}" dist/nkcolor-*.whl
+          cp dist/nkcolor-*.whl release-assets/
+          if [ "${ARCHIVE_EXT}" = "zip" ]; then
+            python -c "import zipfile, pathlib; z=zipfile.ZipFile(pathlib.Path('release-assets') / 'nkcolor-native-${RELEASE_TAG}-${TARGET}.zip', 'w', zipfile.ZIP_DEFLATED); z.write('src/nkcolor/_native/${LIB_NAME}', '${LIB_NAME}'); z.close()"
+          else
+            tar -czf "release-assets/nkcolor-native-${RELEASE_TAG}-${TARGET}.tar.gz" -C src/nkcolor/_native "${LIB_NAME}"
+          fi
+
+      - name: Smoke test installed wheel
+        if: matrix.smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .smoke-venv
+          if [ -x .smoke-venv/Scripts/python.exe ]; then
+            PY=.smoke-venv/Scripts/python.exe
+          else
+            PY=.smoke-venv/bin/python
+          fi
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install release-assets/nkcolor-*.whl
+          "$PY" -c "import nkcolor.native_core as nc; s = nc.native_status(); print(s); assert s['loaded'] is True"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Build sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --outdir release-assets
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-sdist
+          path: release-assets/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [version, wheels, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Write SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
