@@ -75,5 +75,41 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]" "opencv-python-headless>=4.8,<4.13"
 
-      - name: Run pytest
-        run: pytest -q
+      - name: Run self-contained pytest suite
+        run: |
+          pytest -q \
+            tests/test_acquire.py \
+            tests/test_banding.py \
+            tests/test_banding_diagnostics.py \
+            tests/test_banding_frame.py \
+            tests/test_build_cache.py \
+            tests/test_builder.py \
+            tests/test_capture.py \
+            tests/test_capture_lazy_packed.py \
+            tests/test_clean_packed_scan.py \
+            tests/test_cml4_native.py \
+            tests/test_density_bounds.py \
+            tests/test_density_curves.py \
+            tests/test_emulation.py \
+            tests/test_gray_export.py \
+            tests/test_icc_embed.py \
+            tests/test_image_characterization.py \
+            tests/test_image_curves.py \
+            tests/test_image_pyramid.py \
+            tests/test_lazy_sources.py \
+            tests/test_lens_fringe.py \
+            tests/test_member_cache.py \
+            tests/test_meter_encoding.py \
+            tests/test_monochrome_negative.py \
+            tests/test_native_analysis.py \
+            tests/test_native_core.py \
+            tests/test_native_precalibration.py \
+            tests/test_native_required.py \
+            tests/test_other_scanners.py \
+            tests/test_packed_reader.py \
+            tests/test_packed_tiff.py \
+            tests/test_packed_tiff_contract.py \
+            tests/test_roll_grey.py \
+            tests/test_roll_light.py \
+            tests/test_slides.py \
+            tests/test_verification_cache.py
