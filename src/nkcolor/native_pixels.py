@@ -68,7 +68,7 @@ _SIGNATURES = {
     "nkcolor_highlight_samples_rgb16": (_U16, _size, _size, _F64, _size, _F64, _SIZE),
     "nkcolor_highlight_extend_tables": (_F64, _U16, _size, _f64, _f64, _F64),
     "nkcolor_output_edit_hdr_samples_f32": (_U16, _F32, _size, _size, _F32, _F32, _I32, _F64, _SIZE),
-    "nkcolor_output_edit_hdr_rgb16": (_U16, _F32, _U16, _size, _F32, _F32, _I32, _f64),
+    "nkcolor_output_edit_hdr_rgb16": (_U16, _F32, _U16, _size, _F32, _F32, _I32, _f64, _f64),
     "nkcolor_percentile_f64": (_F64, _size, _f64, _F64),
     "nkcolor_lch_rgb16": (
         _U16, _U16, _size, _F64, _F64, _F64, _F64, _F32, _size, _F32, _size, _U16,
@@ -244,6 +244,7 @@ def output_edit_hdr_rgb16(
     top_slopes: np.ndarray | None,
     grade_offsets: np.ndarray | None,
     peak: float,
+    knee: float = 0.90,
 ) -> np.ndarray:
     src = _codes(source)
     height, width = src.shape[:2]
@@ -263,6 +264,7 @@ def output_edit_hdr_rgb16(
         _ptr(slopes_arr, _F32) if slopes_arr is not None else ctypes.cast(0, _F32),
         _ptr(grades_arr, _I32) if grades_arr is not None else ctypes.cast(0, _I32),
         float(peak),
+        float(knee),
     )
     _check(status, "output edit HDR")
     return output

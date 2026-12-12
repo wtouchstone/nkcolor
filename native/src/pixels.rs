@@ -228,57 +228,59 @@ pub unsafe extern "C" fn nkcolor_rotate_bilinear(
 }
 
 // ---------------------------------------------------------------------------
-// Highlight recovery (Column 5: chroma-preserving fixed+gamma + conservative
-// ratio-preserving peak-adaptive smooth C1 shoulder)
+// Highlight recovery: chroma-preserving fixed+gamma with gamma continuation
+// (`min(m, 16)^(1/2.2)`) above Nikon's clip point + concave C1 Mobius shoulder
+// (`t / (1 + (1 - 1/T) * t)`) at a configurable knee (default 0.90).
 
-pub(crate) const HIGHLIGHT_KNEE_MIN: f64 = 0.80;
-pub(crate) const HIGHLIGHT_KNEE_ALPHA: f64 = 1.5;
+pub(crate) const DEFAULT_HIGHLIGHT_KNEE: f64 = 0.90;
+pub(crate) const HIGHLIGHT_KNEE_MIN: f64 = 0.50;
+pub(crate) const HIGHLIGHT_KNEE_MAX: f64 = 0.95;
+pub(crate) const HIGHLIGHT_GAMMA_EXP: f64 = 1.0 / 2.2;
 pub(crate) const MAX_HIGHLIGHT_HEADROOM: f64 = 16.0;
 const OUTPUT_LUT_LEN: usize = 65_536;
-const OUTPUT_LUT_SLOPE_STEP: usize = 256;
 
 #[inline]
-pub(crate) fn output_lut_top_slope(output_lut: &[u16]) -> f64 {
-    let top = output_lut[OUTPUT_LUT_LEN - 1] as f64;
-    let prev = output_lut[OUTPUT_LUT_LEN - 1 - OUTPUT_LUT_SLOPE_STEP] as f64;
-    let slope = (top - prev) / (OUTPUT_LUT_SLOPE_STEP as f64);
-    if slope > 0.0 { slope } else { 0.0 }
+pub(crate) fn clamp_highlight_knee(knee: f64) -> f64 {
+    if !knee.is_finite() {
+        return DEFAULT_HIGHLIGHT_KNEE;
+    }
+    knee.clamp(HIGHLIGHT_KNEE_MIN, HIGHLIGHT_KNEE_MAX)
 }
 
-/// Conservative adaptive knee in display space: `1.0` when `peak <= 1.0`
-/// (exact identity), ramping gently down toward `HIGHLIGHT_KNEE_MIN` (0.80)
-/// as `peak - 1.0` grows so midtones (`<= 0.80`) are never touched.
 #[inline]
-pub(crate) fn adaptive_knee(peak: f64) -> f64 {
-    if peak <= 1.0 {
+pub(crate) fn highlight_display_scale(m_lin: f64) -> f64 {
+    if m_lin <= 1.0 {
         return 1.0;
     }
-    let span = 1.0 - HIGHLIGHT_KNEE_MIN;
-    HIGHLIGHT_KNEE_MIN + span / (1.0 + (HIGHLIGHT_KNEE_ALPHA / span) * (peak - 1.0))
+    let m_cap = if m_lin < MAX_HIGHLIGHT_HEADROOM { m_lin } else { MAX_HIGHLIGHT_HEADROOM };
+    m_cap.powf(HIGHLIGHT_GAMMA_EXP)
 }
 
-/// Smooth C1-at-both-ends shoulder on `[knee, peak] -> [knee, 1.0]`:
-/// `f(knee) = knee`, `f'(knee) = 1`, `f(peak) = 1`, `f'(peak) = 0`.
+/// Strictly concave C1 Mobius shoulder mapping `[knee, peak] -> [knee, 1.0]`:
+/// `f(knee) = knee`, `f'(knee) = 1`, `f(peak) = 1`, and positive end slope
+/// `1 / T^2 > 0` at `peak` (no zero-slope dead zone).
 #[inline]
-pub(crate) fn ratio_c1_shoulder(value: f64, knee: f64, peak: f64) -> f64 {
+pub(crate) fn mobius_shoulder(value: f64, knee: f64, peak: f64) -> f64 {
     if value <= knee {
         return if value > 0.0 { value } else { 0.0 };
     }
-    if value >= peak || peak <= 1.0 || knee >= 1.0 {
+    if peak <= 1.0 + 1e-9 || knee >= 1.0 - 1e-9 || value >= peak {
         return 1.0;
     }
-    let span_in = peak - knee;
     let span_out = 1.0 - knee;
-    let r = span_in / span_out;
-    let u = (value - knee) / span_in;
-    knee + span_out * (1.0 - (1.0 - u).powf(r))
+    let span_in = peak - knee;
+    let big_t = span_in / span_out;
+    let c = 1.0 - 1.0 / big_t;
+    let t = (value - knee) / span_out;
+    let rolled = knee + span_out * (t / (1.0 + c * t));
+    if rolled < 1.0 { rolled } else { 1.0 }
 }
 
 /// Render corrected scan codes into chroma-preserving in-gamut RGB16 plus a
 /// per-pixel display-space highlight scale (`>= 1.0`). Below `m <= 1.0`,
 /// output is bit-for-bit exact Nikon (`rendered`) with `scale = 1.0`. Above
 /// `m > 1.0`, `output_lut` runs on normalized `u / m` (preserving Nikon's
-/// highlight color) and `scale = 1.0 + (min(m, 16.0) - 1.0) * s_top`.
+/// highlight color) and `scale = min(m, 16.0)^(1 / 2.2)`.
 ///
 /// # Safety
 ///
@@ -317,7 +319,6 @@ pub unsafe extern "C" fn nkcolor_highlight_unclipped_rgb16(
     let tables = unsafe { slice::from_raw_parts(tables, table_words) };
     let rendered = unsafe { slice::from_raw_parts(rendered, table_words) };
     let output_lut = unsafe { slice::from_raw_parts(output_lut, OUTPUT_LUT_LEN) };
-    let s_top = output_lut_top_slope(output_lut);
 
     let apply = |((input, result), scale_slot): ((&[u16], &mut [u16]), &mut f32)| -> Result<(), ()> {
         let c0 = input[0] as usize;
@@ -347,8 +348,7 @@ pub unsafe extern "C" fn nkcolor_highlight_unclipped_rgb16(
             let index = (clamped * FS16).round_ties_even() as usize;
             result[channel] = output_lut[index];
         }
-        let m_cap = if m < MAX_HIGHLIGHT_HEADROOM { m } else { MAX_HIGHLIGHT_HEADROOM };
-        *scale_slot = (1.0 + (m_cap - 1.0) * s_top) as f32;
+        *scale_slot = highlight_display_scale(m) as f32;
         Ok(())
     };
     let status = if parallel::should_parallel(pixels) {
@@ -370,8 +370,8 @@ pub unsafe extern "C" fn nkcolor_highlight_unclipped_rgb16(
 }
 
 /// Standalone highlight recovery (`custom_recovery.recover`): chroma-preserving
-/// `output_lut(u / m) * (1 + (m - 1) * s_top)` followed by one conservative
-/// ratio-preserving peak-adaptive smooth C1 shoulder (`k_min = 0.80`).
+/// `output_lut(u / m) * min(m, 16)^(1/2.2)` followed by one ratio-preserving
+/// concave C1 Mobius shoulder at `DEFAULT_HIGHLIGHT_KNEE` (0.90).
 ///
 /// # Safety
 ///
@@ -403,15 +403,9 @@ pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
     let tables = unsafe { slice::from_raw_parts(tables, table_words) };
     let rendered = unsafe { slice::from_raw_parts(rendered, table_words) };
     let output_lut = unsafe { slice::from_raw_parts(output_lut, OUTPUT_LUT_LEN) };
-    let s_top = output_lut_top_slope(output_lut);
-    let h_cap = if headroom < MAX_HIGHLIGHT_HEADROOM { headroom } else { MAX_HIGHLIGHT_HEADROOM };
-    let disp_peak = if h_cap > 1.0 && s_top > 0.0 {
-        1.0 + (h_cap - 1.0) * s_top
-    } else {
-        1.0
-    };
-    let knee = adaptive_knee(disp_peak);
-    let active = disp_peak > 1.0 + 1e-9 && knee < 1.0 - 1e-9;
+    let disp_peak = highlight_display_scale(headroom);
+    let knee = DEFAULT_HIGHLIGHT_KNEE;
+    let active = disp_peak > 1.0 + 1e-9;
 
     let apply = |(input, result): (&[u16], &mut [u16])| -> Result<(), ()> {
         let c0 = input[0] as usize;
@@ -445,8 +439,7 @@ pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
             (r0 as f64 / FS16, r1 as f64 / FS16, r2 as f64 / FS16)
         } else {
             let inv_m = 1.0 / m_lin;
-            let m_cap = if m_lin < MAX_HIGHLIGHT_HEADROOM { m_lin } else { MAX_HIGHLIGHT_HEADROOM };
-            let scale = 1.0 + (m_cap - 1.0) * s_top;
+            let scale = highlight_display_scale(m_lin);
             let mut d = [0.0_f64; 3];
             let channels = [u0, u1, u2];
             for ch in 0..3 {
@@ -459,7 +452,7 @@ pub unsafe extern "C" fn nkcolor_highlight_render_rgb16(
         };
         let m_disp = d0.max(d1).max(d2);
         let factor = if m_disp > knee {
-            ratio_c1_shoulder(m_disp, knee, disp_peak) / m_disp
+            mobius_shoulder(m_disp, knee, disp_peak) / m_disp
         } else {
             1.0
         };
@@ -668,17 +661,18 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_c1_shoulder_is_conservative_and_reaches_white() {
-        assert_eq!(adaptive_knee(1.0), 1.0);
-        let k_105 = adaptive_knee(1.05);
-        assert!(k_105 > 0.93 && k_105 < 0.96);
-        let k_big = adaptive_knee(10.0);
-        assert!((HIGHLIGHT_KNEE_MIN..0.81).contains(&k_big));
-        assert_eq!(ratio_c1_shoulder(0.5, k_105, 1.05), 0.5);
-        assert_eq!(ratio_c1_shoulder(-0.2, k_105, 1.05), 0.0);
-        let at_1 = ratio_c1_shoulder(1.0, k_105, 1.05);
-        assert!(at_1 > k_105 && at_1 < 1.0);
-        assert_eq!(ratio_c1_shoulder(1.05, k_105, 1.05), 1.0);
-        assert_eq!(ratio_c1_shoulder(2.0, k_105, 1.05), 1.0);
+    fn mobius_shoulder_is_concave_and_reaches_white() {
+        assert_eq!(clamp_highlight_knee(0.90), 0.90);
+        assert_eq!(clamp_highlight_knee(0.20), HIGHLIGHT_KNEE_MIN);
+        assert_eq!(clamp_highlight_knee(0.99), HIGHLIGHT_KNEE_MAX);
+        assert_eq!(clamp_highlight_knee(f64::NAN), DEFAULT_HIGHLIGHT_KNEE);
+        assert_eq!(mobius_shoulder(0.5, 0.90, 1.20), 0.5);
+        assert_eq!(mobius_shoulder(-0.2, 0.90, 1.20), 0.0);
+        let at_1 = mobius_shoulder(1.0, 0.90, 1.20);
+        assert!(at_1 > 0.90 && at_1 < 0.98);
+        assert_eq!(mobius_shoulder(1.20, 0.90, 1.20), 1.0);
+        assert_eq!(mobius_shoulder(2.0, 0.90, 1.20), 1.0);
+        // Positive end slope: 1.15 must stay meaningfully below 1.0 (no dead zone).
+        assert!(mobius_shoulder(1.15, 0.90, 1.20) < 0.995);
     }
 }

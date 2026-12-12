@@ -632,8 +632,8 @@ pub unsafe extern "C" fn nkcolor_output_edit_hdr_samples_f32(
     OK
 }
 
-/// Apply unclipped output tone tables + grading + ONE conservative
-/// ratio-preserving peak-adaptive smooth C1 shoulder (`k_min = 0.80`).
+/// Apply unclipped output tone tables + grading + ONE ratio-preserving
+/// concave C1 Mobius shoulder at `knee` (`0.50..0.95`, default `0.90`).
 ///
 /// # Safety
 ///
@@ -651,6 +651,7 @@ pub unsafe extern "C" fn nkcolor_output_edit_hdr_rgb16(
     top_slopes: *const f32,
     grade_offsets: *const i32,
     peak: f64,
+    knee: f64,
 ) -> i32 {
     if source.is_null() || output.is_null() {
         return INVALID_POINTER;
@@ -681,8 +682,8 @@ pub unsafe extern "C" fn nkcolor_output_edit_hdr_rgb16(
         Some(unsafe { slice::from_raw_parts(grade_offsets, 3 * HDR_TABLE_LEN) })
     };
 
-    let knee = crate::pixels::adaptive_knee(peak);
-    let shoulder_on = peak > 1.0 + 1e-9 && knee < 1.0 - 1e-9;
+    let resolved_knee = crate::pixels::clamp_highlight_knee(knee);
+    let shoulder_on = peak > 1.0 + 1e-9 && resolved_knee < 1.0 - 1e-9;
 
     let apply = |(idx, result): (usize, &mut [u16])| {
         let s = match scales {
@@ -692,8 +693,8 @@ pub unsafe extern "C" fn nkcolor_output_edit_hdr_rgb16(
         let mut v = eval_hdr_pixel(&source[idx * 3..idx * 3 + 3], s, tables_opt, slopes_opt, grades);
         if shoulder_on {
             let m = v[0].max(v[1]).max(v[2]);
-            if m > knee {
-                let factor = crate::pixels::ratio_c1_shoulder(m, knee, peak) / m;
+            if m > resolved_knee {
+                let factor = crate::pixels::mobius_shoulder(m, resolved_knee, peak) / m;
                 v[0] *= factor;
                 v[1] *= factor;
                 v[2] *= factor;

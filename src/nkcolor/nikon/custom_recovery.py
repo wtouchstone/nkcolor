@@ -24,12 +24,37 @@ from nkcolor.native_core import get_native_core
 
 from .profiles import FS16
 
-HIGHLIGHT_WHITE_PERCENTILE = 99.95
+HIGHLIGHT_WHITE_PERCENTILE = 99.99
 HIGHLIGHT_BLOCK_SIZE = 4
 MAX_HIGHLIGHT_HEADROOM = 16.0
-HIGHLIGHT_KNEE_MIN = 0.80
+HIGHLIGHT_GAMMA_EXP = 1.0 / 2.2
+DEFAULT_HIGHLIGHT_KNEE = 0.90
+HIGHLIGHT_KNEE_MIN = 0.50
+HIGHLIGHT_KNEE_MAX = 0.95
 HIGHLIGHT_KNEE_ALPHA = 1.5
 _OUTPUT_LUT_SLOPE_STEP = 256
+
+
+def clamp_highlight_knee(knee: float) -> float:
+    """Clamp a highlight shoulder knee into `[0.50, 0.95]`."""
+    try:
+        value = float(knee)
+    except (TypeError, ValueError):
+        return DEFAULT_HIGHLIGHT_KNEE
+    if not np.isfinite(value):
+        return DEFAULT_HIGHLIGHT_KNEE
+    return max(HIGHLIGHT_KNEE_MIN, min(HIGHLIGHT_KNEE_MAX, value))
+
+
+def highlight_display_scale(m_lin):
+    """Display-space headroom scale above Nikon's clip point (`m > 1.0`):
+    `1.0` at or below `1.0`, `min(m, 16)^(1/2.2)` above `1.0`."""
+    arr = np.asarray(m_lin, dtype=np.float64)
+    clipped = np.minimum(np.maximum(arr, 1.0), MAX_HIGHLIGHT_HEADROOM)
+    scaled = np.power(clipped, HIGHLIGHT_GAMMA_EXP)
+    if arr.ndim == 0:
+        return 1.0 if float(arr) <= 1.0 else float(scaled)
+    return np.where(arr > 1.0, scaled, 1.0)
 
 
 def output_lut_top_slope(output_lut: np.ndarray) -> float:
@@ -42,28 +67,33 @@ def output_lut_top_slope(output_lut: np.ndarray) -> float:
 
 
 def adaptive_knee(peak: float) -> float:
-    """Conservative adaptive shoulder knee in display space: `1.0` when
-    `peak <= 1.0` (exact identity), ramping gently down toward
-    `HIGHLIGHT_KNEE_MIN` (0.80) as `peak - 1.0` grows."""
-    if peak <= 1.0:
+    """Default highlight shoulder knee (`0.90` when highlights exceed `1.0`)."""
+    if float(peak) <= 1.0:
         return 1.0
-    span = 1.0 - HIGHLIGHT_KNEE_MIN
-    return HIGHLIGHT_KNEE_MIN + span / (1.0 + (HIGHLIGHT_KNEE_ALPHA / span) * (float(peak) - 1.0))
+    return DEFAULT_HIGHLIGHT_KNEE
+
+
+def mobius_shoulder(values: np.ndarray, knee: float, peak: float) -> np.ndarray:
+    """Strictly concave C1 Mobius shoulder mapping `[knee, peak] -> [knee, 1.0]`:
+    exact identity below `knee`, slope 1 at `knee`, positive slope `1 / T^2` at `peak`."""
+    arr = np.asarray(values, dtype=np.float64)
+    k = clamp_highlight_knee(knee)
+    p = float(peak)
+    if p <= 1.0 + 1e-9 or k >= 1.0 - 1e-9:
+        return np.clip(arr, 0.0, 1.0)
+    span_out = 1.0 - k
+    span_in = p - k
+    big_t = span_in / span_out
+    c = 1.0 - 1.0 / big_t
+    t = np.maximum(arr - k, 0.0) / span_out
+    rolled = np.minimum(1.0, k + span_out * (t / (1.0 + c * t)))
+    positive = np.where(arr > 0.0, arr, 0.0)
+    return np.where(arr <= k, positive, np.where(arr >= p, 1.0, rolled))
 
 
 def ratio_c1_shoulder(values: np.ndarray, knee: float, peak: float) -> np.ndarray:
-    """Smooth C1-at-both-ends shoulder mapping `[knee, peak] -> [knee, 1.0]`:
-    slope 1 at `knee`, value 1 and slope 0 at `peak`."""
-    arr = np.asarray(values, dtype=np.float64)
-    if peak <= 1.0 or knee >= 1.0:
-        return np.clip(arr, 0.0, 1.0)
-    span_in = float(peak) - float(knee)
-    span_out = 1.0 - float(knee)
-    r = span_in / span_out
-    u = np.clip((arr - knee) / span_in, 0.0, 1.0)
-    rolled = knee + span_out * (1.0 - np.power(1.0 - u, r))
-    positive = np.where(arr > 0.0, arr, 0.0)
-    return np.where(arr <= knee, positive, np.where(arr >= peak, 1.0, rolled))
+    """Alias for `mobius_shoulder`."""
+    return mobius_shoulder(values, knee, peak)
 
 
 def stable_highlight_samples(values: np.ndarray) -> np.ndarray:
@@ -171,14 +201,12 @@ def recover_unclipped(
     if not np.any(mask):
         return base, scale
 
-    s_top = output_lut_top_slope(lut)
     m = brightest[mask]
     norm = np.clip(values[mask] / m[:, None], 0.0, 1.0)
     indexes = np.rint(norm * FS16).astype(np.int64)
     output = base.copy()
     output[mask] = lut[indexes]
-    m_cap = np.minimum(m, MAX_HIGHLIGHT_HEADROOM)
-    scale[mask] = (1.0 + (m_cap - 1.0) * s_top).astype(np.float32)
+    scale[mask] = highlight_display_scale(m).astype(np.float32)
     return output, scale
 
 
@@ -190,8 +218,8 @@ def recover(
     output_lut: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Standalone highlight recovery: chroma-preserving `output_lut(u / m)`
-    scaled by `1 + (m - 1) * s_top`, then ONE conservative ratio-preserving
-    peak-adaptive smooth C1 shoulder (`k_min = 0.80`)."""
+    scaled by `min(m, 16)^(1/2.2)`, then ONE ratio-preserving concave C1
+    Mobius shoulder at `DEFAULT_HIGHLIGHT_KNEE` (0.90)."""
     lut = _default_output_lut() if output_lut is None else np.ascontiguousarray(output_lut, dtype=np.uint16)
     rendered = (
         _default_rendered_tables(extended_tables, lut)
@@ -207,11 +235,9 @@ def recover(
         [rendered[channel, codes[..., channel]] for channel in range(3)],
         axis=-1,
     )
-    s_top = output_lut_top_slope(lut)
-    h_cap = min(peak, MAX_HIGHLIGHT_HEADROOM)
-    disp_peak = 1.0 + (h_cap - 1.0) * s_top if (h_cap > 1.0 and s_top > 0.0) else 1.0
-    knee = adaptive_knee(disp_peak)
-    if disp_peak <= 1.0 + 1e-9 or knee >= 1.0 - 1e-9:
+    disp_peak = float(highlight_display_scale(peak))
+    knee = DEFAULT_HIGHLIGHT_KNEE
+    if disp_peak <= 1.0 + 1e-9:
         return base
 
     values = _extended_values(codes, extended_tables)
@@ -222,15 +248,14 @@ def recover(
         m = m_lin[over]
         norm = np.clip(values[over] / m[:, None], 0.0, 1.0)
         idx = np.rint(norm * FS16).astype(np.int64)
-        m_cap = np.minimum(m, MAX_HIGHLIGHT_HEADROOM)
-        scale = 1.0 + (m_cap - 1.0) * s_top
+        scale = highlight_display_scale(m)
         disp[over] = (lut[idx].astype(np.float64) / FS16) * scale[:, None]
 
     m_disp = np.max(disp, axis=2)
     touch = m_disp > knee
     if not np.any(touch):
         return base
-    rolled_m = ratio_c1_shoulder(m_disp[touch], knee, disp_peak)
+    rolled_m = mobius_shoulder(m_disp[touch], knee, disp_peak)
     factor = (rolled_m / m_disp[touch])[:, None]
     output = base.copy()
     output[touch] = np.rint(np.clip(disp[touch] * factor, 0.0, 1.0) * FS16).astype(np.uint16)
@@ -239,15 +264,21 @@ def recover(
 
 __all__ = [
     "adaptive_knee",
+    "clamp_highlight_knee",
     "code_samples",
     "codes_headroom",
     "headroom_from_samples",
+    "highlight_display_scale",
+    "mobius_shoulder",
     "output_lut_top_slope",
     "ratio_c1_shoulder",
     "recover",
     "recover_unclipped",
+    "DEFAULT_HIGHLIGHT_KNEE",
     "HIGHLIGHT_BLOCK_SIZE",
+    "HIGHLIGHT_GAMMA_EXP",
     "HIGHLIGHT_KNEE_ALPHA",
+    "HIGHLIGHT_KNEE_MAX",
     "HIGHLIGHT_KNEE_MIN",
     "HIGHLIGHT_WHITE_PERCENTILE",
     "MAX_HIGHLIGHT_HEADROOM",

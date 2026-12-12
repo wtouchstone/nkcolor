@@ -1009,13 +1009,13 @@ class NikonEditSession:
         return self.precalibration_model(settings)
 
     def browser_render_model(
-        self, settings: EditSettings, recovery_bounds=None
+        self, settings: EditSettings, recovery_bounds=None, *, compute_headroom: bool = True
     ) -> BrowserRenderModel:
         """The frame's model for a browser render (``BrowserRenderModel``).
 
         ``recovery_bounds`` is the raw-image box the highlight white point is
         measured in, as for a preview render; it must be given when highlight
-        recovery is on.
+        recovery is on and ``compute_headroom`` is true.
         """
         model = self._build(settings)
         variant = self.light_variant()
@@ -1024,17 +1024,18 @@ class NikonEditSession:
         output_lut = None
         headroom = 1.0
         if settings.highlight_recovery:
-            if recovery_bounds is None:
+            if compute_headroom and recovery_bounds is None:
                 raise ValueError("a browser render with highlight recovery needs its bounds")
             extended = renderer.extended_tables(model)
             output_lut = renderer.recovery_output_lut()
-            headroom = self._cached_highlight_headroom(
-                settings,
-                model.selected_exposures,
-                model.final_reference,
-                extended,
-                recovery_bounds,
-            )
+            if compute_headroom:
+                headroom = self._cached_highlight_headroom(
+                    settings,
+                    model.selected_exposures,
+                    model.final_reference,
+                    extended,
+                    recovery_bounds,
+                )
         return BrowserRenderModel(
             model=model,
             span=np.asarray(renderer.context.span),

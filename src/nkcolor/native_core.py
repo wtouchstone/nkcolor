@@ -953,11 +953,12 @@ class NativeCore:
         top_slopes: Optional[np.ndarray],
         grade_offsets: Optional[np.ndarray],
         peak: float,
+        knee: float = 0.90,
     ) -> np.ndarray:
         from . import native_pixels
 
         return native_pixels.output_edit_hdr_rgb16(
-            self, image, scale, tables, top_slopes, grade_offsets, peak
+            self, image, scale, tables, top_slopes, grade_offsets, peak, knee
         )
 
     def percentile(self, values: np.ndarray, q: float) -> float:
