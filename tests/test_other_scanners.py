@@ -15,7 +15,9 @@ from nkcolor.capture import parse_meter_record
 from nkcolor.nikon import builder
 from nkcolor.nikon.assets import DEFAULT_ASSET_CACHE
 from nkcolor.nikon.profiles import (
+    LS4000_MONOCHROME_PIPELINE,
     LS4000_PIPELINE,
+    LS8000_MONOCHROME_PIPELINE,
     LS8000_PIPELINE,
     LS9000_MONOCHROME_PIPELINE,
     LS9000_PIPELINE,
@@ -63,8 +65,10 @@ def test_the_new_scanners_reuse_the_module_data_and_are_not_validated():
 
 def test_black_and_white_follows_the_module():
     assert scanner_pipeline("LS-9000 ED", MONOCHROME_NEGATIVE) is LS9000_MONOCHROME_PIPELINE
-    assert scanner_pipeline("LS-4000 ED", MONOCHROME_NEGATIVE) is None
-    assert scanner_pipeline("LS-8000 ED", MONOCHROME_NEGATIVE) is None
+    assert scanner_pipeline("LS-4000 ED", MONOCHROME_NEGATIVE) is LS4000_MONOCHROME_PIPELINE
+    assert scanner_pipeline("LS-40 ED", MONOCHROME_NEGATIVE) is LS4000_MONOCHROME_PIPELINE
+    assert scanner_pipeline("LS-8000 ED", MONOCHROME_NEGATIVE) is LS8000_MONOCHROME_PIPELINE
+    assert scanner_pipeline("Epson V850", MONOCHROME_NEGATIVE) is None
 
 
 def test_a_capture_from_a_new_scanner_is_not_validated():

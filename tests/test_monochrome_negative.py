@@ -21,6 +21,9 @@ from nkcolor.nikon.edit import EditSettings, NikonEditSession
 from nkcolor.nikon.frame_context import NikonFrameContext
 from nkcolor.nikon.pipeline import _tables, has_complete_nikon_evidence, render_capture
 from nkcolor.nikon.profiles import (
+    LS4000_MONOCHROME_PIPELINE,
+    LS8000_MONOCHROME_PIPELINE,
+    LS8000_PIPELINE,
     MONOCHROME_NEGATIVE,
     NEGATIVE,
     SMALL_SCANNER_MONOCHROME_PIPELINE,
@@ -66,17 +69,41 @@ def test_black_and_white_evidence_needs_a_scanner_with_the_ported_path():
     manifest = {"scanner": {"model": "LS-50 ED"}, "meter": {"method": "nikon-monochrome-negative"}}
     assert has_complete_nikon_evidence(manifest)
     assert capture_pipeline(manifest) is SMALL_SCANNER_MONOCHROME_PIPELINE
-    # The LS-8000 module has its own analyzer; its B&W path is not ported
+    # LS8000.md3 and LS4000.md3 use their single colour curve set with B&W pass factors
     manifest["scanner"]["model"] = "LS-8000 ED"
-    assert not has_complete_nikon_evidence(manifest)
-    assert capture_pipeline(manifest) is None
+    assert has_complete_nikon_evidence(manifest)
+    assert capture_pipeline(manifest) is LS8000_MONOCHROME_PIPELINE
     assert supports_nikon_negative_meter("LS-50 ED", MONOCHROME_NEGATIVE)
-    assert not supports_nikon_negative_meter("LS-8000 ED", MONOCHROME_NEGATIVE)
+    assert supports_nikon_negative_meter("LS-8000 ED", MONOCHROME_NEGATIVE)
+    assert supports_nikon_negative_meter("LS-4000 ED", MONOCHROME_NEGATIVE)
+    assert capture_pipeline({"scanner": {"model": "LS-4000 ED"}, "meter": {"method": "nikon-monochrome-negative"}}) \
+        is LS4000_MONOCHROME_PIPELINE
+    assert capture_pipeline({"scanner": {"model": "Epson V850"}, "meter": {"method": "nikon-monochrome-negative"}}) \
+        is None
+    assert not supports_nikon_negative_meter("Epson V850", MONOCHROME_NEGATIVE)
     # Older captures are colour negatives
     assert capture_pipeline({"scanner": {"model": "LS-50 ED"}, "meter": {"method": "nikon-negative"}}) \
         is SMALL_SCANNER_PIPELINE
     with pytest.raises(ValueError):
         scanner_pipeline("LS-50 ED", "slide")
+
+
+def test_ls8000_black_and_white_uses_ls8000_curve_and_renders_monochrome(tmp_path):
+    """LS8000.md3:0x1003b0ef loads the LS-8000 colour curve set unconditionally
+    for B&W negative (0x21) and Nikon Scan converts the finished RGB to gray."""
+    bundle = _bw_capture(tmp_path, model="LS-8000 ED")
+    context = NikonFrameContext.from_capture(bundle)
+    assert context.profile is LS8000_MONOCHROME_PIPELINE
+    assert not context.cms_supported
+    assert LS8000_MONOCHROME_PIPELINE.characteristic_sha256 == LS8000_PIPELINE.characteristic_sha256
+    assert LS8000_MONOCHROME_PIPELINE.variant is builder.LS8000_BUILDER
+
+    session = NikonEditSession(bundle.root)
+    assert session.monochrome
+    rendered, metadata = session.render(EditSettings.from_mapping({"cms": True}), quality="display")
+    assert metadata["cms"] is False
+    assert np.array_equal(rendered[..., 0], rendered[..., 1])
+    assert np.array_equal(rendered[..., 1], rendered[..., 2])
 
 
 def test_the_black_and_white_curve_set_is_nikons_0x21_table():

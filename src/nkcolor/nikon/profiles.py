@@ -149,6 +149,18 @@ LS9000_MONOCHROME_PIPELINE = replace(
     aliases=SUPPORTED_LS9000_SCANNERS,
     recorded_analyzer_rect=True,
 )
+# Film type B&W (0x21) in LS8000.md3 and LS4000.md3: both modules test 0x21
+# only for the meter pass factors (LS8000.md3:0x1003e4b1, 0x100d2670) and load
+# the single colour characteristic curve set unconditionally for Nikon's frame
+# setup (LS8000.md3:0x1003b0ef, LS4000.md3:0x10034f6f). Nikon Scan converts the
+# finished 3-channel RGB image to gray on the host (StdFilters2.dll:0x1001ae91).
+LS8000_MONOCHROME_PIPELINE = replace(
+    LS8000_PIPELINE,
+    name="LS-8000 black and white negative",
+    cms_supported=False,
+    film=MONOCHROME_NEGATIVE,
+    validated=False,
+)
 LS4000_PIPELINE = replace(
     LS8000_PIPELINE,
     name="LS-4000/LS-40",
@@ -161,10 +173,19 @@ LS4000_PIPELINE = replace(
     validated=False,
     recorded_analyzer_rect=True,
 )
+LS4000_MONOCHROME_PIPELINE = replace(
+    LS4000_PIPELINE,
+    name="LS-4000/LS-40 black and white negative",
+    cms_supported=False,
+    film=MONOCHROME_NEGATIVE,
+    validated=False,
+)
 SCANNER_PIPELINES = (LS9000_PIPELINE, LS8000_PIPELINE, LS4000_PIPELINE, SMALL_SCANNER_PIPELINE)
 MONOCHROME_PIPELINES = {
     SMALL_SCANNER_PIPELINE.name: SMALL_SCANNER_MONOCHROME_PIPELINE,
+    LS8000_PIPELINE.name: LS8000_MONOCHROME_PIPELINE,
     LS9000_PIPELINE.name: LS9000_MONOCHROME_PIPELINE,
+    LS4000_PIPELINE.name: LS4000_MONOCHROME_PIPELINE,
 }
 
 

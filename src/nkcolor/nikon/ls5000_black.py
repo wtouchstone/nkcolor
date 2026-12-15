@@ -31,7 +31,7 @@ from . import builder
 from .assets import DEFAULT_ASSET_CACHE, NikonAssetCache, NikonAssets
 from .frame_context import NikonFrameContext
 from .precalibration import PrecalibrationBuilder
-from .profiles import LS8000_PIPELINE, ScannerPipeline
+from .profiles import LS8000_MONOCHROME_PIPELINE, LS8000_PIPELINE, ScannerPipeline
 
 OFF = "off"
 CLIP = "clip"
@@ -75,7 +75,10 @@ def toe_clip(fixed: np.ndarray) -> np.ndarray:
 
 def applies(profile: Optional[ScannerPipeline]) -> bool:
     """Whether the modes change anything for this scanner profile."""
-    return profile is not None and profile.name == LS8000_PIPELINE.name
+    return profile is not None and profile.name in (
+        LS8000_PIPELINE.name,
+        LS8000_MONOCHROME_PIPELINE.name,
+    )
 
 
 def mode_from_mapping(value: object) -> str:
