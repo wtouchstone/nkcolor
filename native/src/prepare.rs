@@ -19,8 +19,6 @@
 
 use std::slice;
 
-use crate::npy;
-
 const OK: i32 = 0;
 const INVALID_POINTER: i32 = 1;
 const INVALID_ARGUMENT: i32 = 2;
@@ -510,20 +508,18 @@ pub unsafe extern "C" fn nkcolor_display_negative(
 // ---------------------------------------------------------------------------
 // Film base
 
-const MIN_BLOCK: usize = 4;
-const BLOCK_DIVISOR: f64 = 400.0;
-const TOP_FRACTION: f64 = 0.3;
-const CLIP_MARGIN: f64 = 0.995;
-const RAILED_LIMIT: f64 = 0.10;
-const RAILED_BLOCK: f64 = 0.25;
-const SPREAD_LIMIT: f64 = 0.15;
-const FULL_SCALE: f64 = 0.999;
+const SATURATED_LIMIT: f64 = 0.99;
+const CLIP_RAIL: f64 = 0.985;
+const CLIP_FRACTION_LIMIT: f64 = 0.02;
+const BASE_PERCENTILE: f64 = 99.5;
 
 /// Film base reading results: `status` 0 is "ok".
 pub const FILM_BASE_OK: i32 = 0;
 pub const FILM_BASE_TOO_SMALL: i32 = 1;
 pub const FILM_BASE_ON_RAIL: i32 = 2;
+#[allow(dead_code)]
 pub const FILM_BASE_WALL: i32 = 3;
+#[allow(dead_code)]
 pub const FILM_BASE_SPREAD: i32 = 4;
 
 pub struct FilmBase {
@@ -534,149 +530,90 @@ pub struct FilmBase {
     pub status: i32,
 }
 
-/// `find_film_base` of a 16-bit scan read as `code / divisor`.
+fn histogram_percentile_u16(hist: &[u64; 65536], total: u64, percentile: f64, divisor: f64) -> f64 {
+    let position = (percentile / 100.0) * (total - 1) as f64;
+    let low_index = position.floor() as u64;
+    let high_index = position.ceil() as u64;
+    let fraction = position - low_index as f64;
+    let mut cumulative = 0u64;
+    let mut low_code = 0usize;
+    let mut high_code = 0usize;
+    let mut found_low = false;
+    for (code, &count) in hist.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        cumulative += count;
+        if !found_low && cumulative > low_index {
+            low_code = code;
+            found_low = true;
+        }
+        if cumulative > high_index {
+            high_code = code;
+            break;
+        }
+    }
+    let a = low_code as f64 / divisor;
+    let b = high_code as f64 / divisor;
+    let difference = b - a;
+    if difference >= 0.0 {
+        a + difference * fraction
+    } else {
+        a + difference * fraction
+    }
+}
+
+/// Direct per-channel `find_film_base` of a 16-bit image read as `code / divisor`.
 ///
-/// NumPy's block means add each block's values in row order, one after the
-/// other; the column means and deviations of the selected blocks add the
-/// rows in order. The mean of the selected blocks' rail shares is a
-/// contiguous one-dimensional mean, which NumPy adds by pairwise summation.
+/// Single sequential pass into three 65,536-bin histograms: drops saturated
+/// pixels (`>= 0.99`) and computes the exact 99.5th percentile per channel,
+/// matching `np.percentile(unsat, 99.5)` bit for bit.
 pub fn find_film_base(view: &View<u16>, divisor: f64) -> FilmBase {
     let (h, w) = (view.height, view.width);
-    let linear = |row: usize, column: usize, channel: usize| -> f64 {
-        view.at(row, column, channel) as f64 / divisor
-    };
-    let n = MIN_BLOCK.max(((h.min(w)) as f64 / BLOCK_DIVISOR).round_ties_even() as usize);
-    let mut ceiling = [f64::NEG_INFINITY; 3];
+    let total = (h as u64) * (w as u64);
+    if total == 0 {
+        return FilmBase {
+            value: [1.0; 3],
+            clipped: [1.0; 3],
+            on_wall: 0.0,
+            spread: 0.0,
+            status: FILM_BASE_TOO_SMALL,
+        };
+    }
+    let mut hists = vec![[0u64; 65536]; 3];
+    let mut unsat_counts = [0u64; 3];
     for row in 0..h {
         for column in 0..w {
             for channel in 0..3 {
-                let value = linear(row, column, channel);
-                if value > ceiling[channel] {
-                    ceiling[channel] = value;
+                let code = view.at(row, column, channel);
+                if (code as f64 / divisor) < SATURATED_LIMIT {
+                    hists[channel][code as usize] += 1;
+                    unsat_counts[channel] += 1;
                 }
             }
         }
     }
-    let too_small = FilmBase {
-        value: ceiling,
-        clipped: [1.0; 3],
-        on_wall: 0.0,
-        spread: 0.0,
-        status: FILM_BASE_TOO_SMALL,
-    };
-    let block_rows = h / n;
-    let block_columns = w / n;
-    if block_rows == 0 || block_columns == 0 {
-        return too_small;
-    }
-    let blocks = block_rows * block_columns;
-    let area = (n * n) as f64;
-    let mut means = vec![[0.0f64; 3]; blocks];
-    let mut railed = vec![0.0f64; blocks];
-    let mut full = vec![[0.0f64; 3]; blocks];
-    let rail: [f64; 3] = std::array::from_fn(|channel| ceiling[channel] - 1e-12);
-    for block_row in 0..block_rows {
-        for block_column in 0..block_columns {
-            let index = block_row * block_columns + block_column;
-            let mut sum = [0.0f64; 3];
-            let mut on_rail = 0u64;
-            let mut at_full = [0u64; 3];
-            for row in block_row * n..(block_row + 1) * n {
-                for column in block_column * n..(block_column + 1) * n {
-                    let mut any = false;
-                    for channel in 0..3 {
-                        let value = linear(row, column, channel);
-                        sum[channel] += value;
-                        any |= value >= rail[channel];
-                        at_full[channel] += (value >= FULL_SCALE) as u64;
-                    }
-                    on_rail += any as u64;
-                }
-            }
-            means[index] = std::array::from_fn(|channel| sum[channel] / area);
-            railed[index] = on_rail as f64 / area;
-            full[index] = std::array::from_fn(|channel| at_full[channel] as f64 / area);
-        }
-    }
-    if blocks < 20 {
-        return too_small;
-    }
-    let reference: [f64; 3] = std::array::from_fn(|channel| {
-        let mut column: Vec<f64> = means.iter().map(|mean| mean[channel]).collect();
-        npy::percentile(&mut column, 99.9)
-    });
-    let rank: Vec<f64> = means
-        .iter()
-        .map(|mean| {
-            let mut value = mean[0] / numpy_maximum(reference[0], 1e-9);
-            for channel in 1..3 {
-                value = numpy_minimum(value, mean[channel] / numpy_maximum(reference[channel], 1e-9));
-            }
-            value
-        })
-        .collect();
-    let usable: Vec<bool> = railed.iter().map(|&value| value <= RAILED_BLOCK).collect();
-    let usable_count = usable.iter().filter(|&&value| value).count();
-    let keep: Vec<bool> = if usable_count >= 50 {
-        let mut ranks: Vec<f64> = rank
-            .iter()
-            .zip(&usable)
-            .filter_map(|(&value, &ok)| ok.then_some(value))
-            .collect();
-        let threshold = npy::percentile(&mut ranks, 100.0 - TOP_FRACTION);
-        rank.iter().zip(&usable).map(|(&value, &ok)| ok && value >= threshold).collect()
-    } else {
-        let mut ranks = rank.clone();
-        let threshold = npy::percentile(&mut ranks, 100.0 - TOP_FRACTION);
-        rank.iter().map(|&value| value >= threshold).collect()
-    };
-    let selected: Vec<[f64; 3]> =
-        means.iter().zip(&keep).filter_map(|(mean, &k)| k.then_some(*mean)).collect();
-    let count = selected.len() as f64;
-    let base: [f64; 3] = std::array::from_fn(|channel| {
-        let mut column: Vec<f64> = selected.iter().map(|mean| mean[channel]).collect();
-        npy::median(&mut column)
-    });
-    let column_mean = |values: &[[f64; 3]]| -> [f64; 3] {
-        let mut sum = [0.0f64; 3];
-        for value in values {
-            for channel in 0..3 {
-                sum[channel] += value[channel];
+    let mut base = [0.0f64; 3];
+    let mut clipped = [0.0f64; 3];
+    let mut any_clipped = false;
+    for channel in 0..3 {
+        let unsat = unsat_counts[channel];
+        let sat_frac = (total - unsat) as f64 / total as f64;
+        if unsat == 0 {
+            base[channel] = 1.0;
+            clipped[channel] = 1.0;
+            any_clipped = true;
+        } else {
+            let value = histogram_percentile_u16(&hists[channel], unsat, BASE_PERCENTILE, divisor);
+            base[channel] = value;
+            if value >= CLIP_RAIL || sat_frac > CLIP_FRACTION_LIMIT {
+                clipped[channel] = 1.0;
+                any_clipped = true;
             }
         }
-        std::array::from_fn(|channel| sum[channel] / values.len() as f64)
-    };
-    let average = column_mean(&selected);
-    let mut squares = [0.0f64; 3];
-    for value in &selected {
-        for channel in 0..3 {
-            let difference = value[channel] - average[channel];
-            squares[channel] += difference * difference;
-        }
     }
-    let spread_values: [f64; 3] = std::array::from_fn(|channel| {
-        (squares[channel] / count).sqrt() / numpy_maximum(average[channel], 1e-9)
-    });
-    let selected_full: Vec<[f64; 3]> =
-        full.iter().zip(&keep).filter_map(|(value, &k)| k.then_some(*value)).collect();
-    let clipped = column_mean(&selected_full);
-    let selected_railed: Vec<f64> =
-        railed.iter().zip(&keep).filter_map(|(&value, &k)| k.then_some(value)).collect();
-    let on_wall = npy::mean(&selected_railed);
-    let mut spread = spread_values[0];
-    for &value in &spread_values[1..] {
-        spread = numpy_maximum(spread, value);
-    }
-    let status = if (0..3).any(|channel| base[channel] >= CLIP_MARGIN * ceiling[channel]) {
-        FILM_BASE_ON_RAIL
-    } else if on_wall > RAILED_LIMIT {
-        FILM_BASE_WALL
-    } else if spread > SPREAD_LIMIT {
-        FILM_BASE_SPREAD
-    } else {
-        FILM_BASE_OK
-    };
-    FilmBase { value: base, clipped, on_wall, spread, status }
+    let status = if any_clipped { FILM_BASE_ON_RAIL } else { FILM_BASE_OK };
+    FilmBase { value: base, clipped, on_wall: 0.0, spread: 0.0, status }
 }
 
 /// `find_film_base` of an H by W by C (C >= 3) 16-bit scan read as
@@ -713,6 +650,171 @@ pub unsafe extern "C" fn nkcolor_film_base_rgb16(
     results[3..6].copy_from_slice(&reading.clipped);
     results[6] = reading.on_wall;
     results[7] = reading.spread;
+    unsafe { *status = reading.status };
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// Film Dmax (maximum macroscopic negative density inside picture area)
+
+pub struct FilmDmax {
+    pub value: [f64; 3],
+    pub status: i32,
+}
+
+fn morph_close_u16(src: &[u16], h: usize, w: usize, rad: usize) -> Vec<u16> {
+    let n = h * w;
+    let mut tmp = vec![0u16; n];
+    let mut dil = vec![0u16; n];
+    let mut out = vec![0u16; n];
+
+    // Separable dilate (max).
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            let a = x.saturating_sub(rad);
+            let b = (x + rad).min(w - 1);
+            let mut m = 0u16;
+            for &v in &row[a..=b] {
+                if v > m {
+                    m = v;
+                }
+            }
+            dst[x] = m;
+        }
+    }
+    for y in 0..h {
+        let a = y.saturating_sub(rad);
+        let b = (y + rad).min(h - 1);
+        for x in 0..w {
+            let mut m = 0u16;
+            for k in a..=b {
+                let v = tmp[k * w + x];
+                if v > m {
+                    m = v;
+                }
+            }
+            dil[y * w + x] = m;
+        }
+    }
+
+    // Separable erode (min).
+    for y in 0..h {
+        let row = &dil[y * w..(y + 1) * w];
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            let a = x.saturating_sub(rad);
+            let b = (x + rad).min(w - 1);
+            let mut m = u16::MAX;
+            for &v in &row[a..=b] {
+                if v < m {
+                    m = v;
+                }
+            }
+            dst[x] = m;
+        }
+    }
+    for y in 0..h {
+        let a = y.saturating_sub(rad);
+        let b = (y + rad).min(h - 1);
+        for x in 0..w {
+            let mut m = u16::MAX;
+            for k in a..=b {
+                let v = tmp[k * w + x];
+                if v < m {
+                    m = v;
+                }
+            }
+            out[y * w + x] = m;
+        }
+    }
+
+    out
+}
+
+/// Measure per-channel Dmax linear transmittance of a 16-bit negative scan.
+///
+/// Restricts to the picture interior (`10%..90%` rows, `8%..92%` cols), runs
+/// morphological closing (equivalent to density opening) to erase opaque dust
+/// and hairs, and takes the 0.1th percentile of nonzero closed codes (the
+/// 99.9th percentile in optical density).
+pub fn find_film_dmax(view: &View<u16>, divisor: f64) -> FilmDmax {
+    let (h, w) = (view.height, view.width);
+    let r0 = (0.10 * h as f64).floor() as usize;
+    let r1 = (0.90 * h as f64).ceil() as usize;
+    let c0 = (0.08 * w as f64).floor() as usize;
+    let c1 = (0.92 * w as f64).ceil() as usize;
+    if r1 <= r0 || c1 <= c0 || (r1 - r0) < 9 || (c1 - c0) < 9 {
+        return FilmDmax {
+            value: [1.0; 3],
+            status: FILM_BASE_TOO_SMALL,
+        };
+    }
+    let ph = r1 - r0;
+    let pw = c1 - c0;
+    let rad = if ph.max(pw) < 600 { 1 } else { 2 };
+    let mut plane = vec![0u16; ph * pw];
+    let mut value = [0.0f64; 3];
+    for channel in 0..3 {
+        for ly in 0..ph {
+            let dst = &mut plane[ly * pw..(ly + 1) * pw];
+            for lx in 0..pw {
+                dst[lx] = view.at(r0 + ly, c0 + lx, channel);
+            }
+        }
+        let closed = morph_close_u16(&plane, ph, pw, rad);
+        let mut hist = vec![0u64; 65536];
+        let mut nonzero = 0u64;
+        for &code in &closed {
+            if code >= 1 {
+                hist[code as usize] += 1;
+                nonzero += 1;
+            }
+        }
+        if nonzero == 0 {
+            value[channel] = 1.0 / divisor;
+        } else {
+            let hist_arr: &[u64; 65536] = hist.as_slice().try_into().unwrap();
+            value[channel] = histogram_percentile_u16(hist_arr, nonzero, 0.1, divisor);
+        }
+    }
+    FilmDmax {
+        value,
+        status: FILM_BASE_OK,
+    }
+}
+
+/// `find_film_dmax` of an H by W by C (C >= 3) 16-bit scan read as
+/// `code / divisor`. `results` receives 3 linear transmittance values; `status`
+/// receives `FILM_BASE_*`.
+///
+/// # Safety
+///
+/// `pixels` must address the view; `results` 3 values; `status` one value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nkcolor_film_dmax_rgb16(
+    pixels: *const u16,
+    height: usize,
+    width: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    divisor: f64,
+    results: *mut f64,
+    status: *mut i32,
+) -> i32 {
+    if pixels.is_null() || results.is_null() || status.is_null() {
+        return INVALID_POINTER;
+    }
+    if height == 0 || width == 0 || !(divisor > 0.0) {
+        return INVALID_ARGUMENT;
+    }
+    let Some(view) = (unsafe { View::new(pixels, height, width, row_stride, pixel_stride, 3) }) else {
+        return INVALID_ARGUMENT;
+    };
+    let reading = find_film_dmax(&view, divisor);
+    let results = unsafe { slice::from_raw_parts_mut(results, 3) };
+    results.copy_from_slice(&reading.value);
     unsafe { *status = reading.status };
     OK
 }
@@ -867,6 +969,7 @@ pub unsafe extern "C" fn nkcolor_neutral_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::npy;
 
     #[test]
     fn percentile_from_counts_matches_the_sorted_values() {
@@ -882,5 +985,45 @@ mod tests {
             assert_eq!(actual, expected, "q = {q}");
         }
         sorted.clear();
+    }
+
+    #[test]
+    fn find_film_dmax_ignores_black_border_and_opaque_dust() {
+        let h = 100usize;
+        let w = 100usize;
+        let mut pixels = vec![12_000u16; h * w * 3];
+        // Black holder border outside the interior crop.
+        for y in 0..h {
+            for x in 0..w {
+                if y < 8 || y >= 92 || x < 6 || x >= 94 {
+                    let p = (y * w + x) * 3;
+                    pixels[p] = 10;
+                    pixels[p + 1] = 10;
+                    pixels[p + 2] = 10;
+                }
+            }
+        }
+        // Small opaque dust specks (1-2 px) inside the picture interior.
+        for &(dy, dx) in &[(40, 40), (55, 60), (70, 30)] {
+            for y in dy..=dy + 1 {
+                for x in dx..=dx + 1 {
+                    let p = (y * w + x) * 3;
+                    pixels[p] = 50;
+                    pixels[p + 1] = 50;
+                    pixels[p + 2] = 50;
+                }
+            }
+        }
+        let view = unsafe { View::new(pixels.as_ptr(), h, w, w * 3, 3, 3) }.unwrap();
+        let reading = find_film_dmax(&view, 65535.0);
+        assert_eq!(reading.status, FILM_BASE_OK);
+        for c in 0..3 {
+            let expected = 12_000.0 / 65535.0;
+            assert!(
+                (reading.value[c] - expected).abs() < 1e-6,
+                "ch {c}: got {}, expected {expected}",
+                reading.value[c]
+            );
+        }
     }
 }

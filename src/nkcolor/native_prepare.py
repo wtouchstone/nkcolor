@@ -32,6 +32,7 @@ DISPLAY_NEGATIVE = register_step(
     "display_negative", "Inverts a raw negative for display."
 ).name
 FILM_BASE = register_step("film_base", "Finds the film base of an uncropped scan.").name
+FILM_DMAX = register_step("film_dmax", "Finds the maximum negative density of a scan's picture area.").name
 ROLL_PIXELS = register_step(
     "roll_pixels", "Reads the roll analysis pixels as densities and finds Nikon's neutral pixels."
 ).name
@@ -46,6 +47,7 @@ FUNCTIONS = (
     "nkcolor_density_bounds",
     "nkcolor_display_negative",
     "nkcolor_film_base_rgb16",
+    "nkcolor_film_dmax_rgb16",
     "nkcolor_roll_densities",
     "nkcolor_neutral_mask",
     "nkcolor_autocrop_detect",
@@ -79,6 +81,7 @@ _SIGNATURES = {
         _vp, _u32, _size, _size, _size, _size, _vp, _u32, _size, _size, _size, _size, _f64, _U8,
     ),
     "nkcolor_film_base_rgb16": (_U16, _size, _size, _size, _size, _f64, _F64, _I32),
+    "nkcolor_film_dmax_rgb16": (_U16, _size, _size, _size, _size, _f64, _F64, _I32),
     "nkcolor_roll_densities": (_U16, _size, _size, _F64, _F64, _U8, _F64, _SIZE),
     "nkcolor_neutral_mask": (_U16, _size, _size, _F64, ctypes.c_uint8, _U8),
     "nkcolor_autocrop_detect": (
@@ -266,6 +269,24 @@ def film_base(core: NativeCore, source16: np.ndarray, divisor: float = 65535.0):
     )
     _check(status, "film base")
     return results[:3].copy(), results[3:6].copy(), float(results[6]), float(results[7]), int(state.value)
+
+
+def film_dmax(core: NativeCore, source16: np.ndarray, divisor: float = 65535.0):
+    """``find_film_dmax`` of a 16-bit scan read as ``code / divisor``.
+
+    Returns the per-channel linear Dmax transmittance and state (``FILM_BASE_*``).
+    """
+    view, _dtype, row_stride, pixel_stride = picture_view(source16, (np.uint16,))
+    if view.shape[0] == 0 or view.shape[1] == 0:
+        raise ValueError("the scan has no pixels")
+    results = np.empty(3, dtype=np.float64)
+    state = ctypes.c_int32(0)
+    status = core.library.nkcolor_film_dmax_rgb16(
+        _ptr(view, _U16), view.shape[0], view.shape[1], row_stride, pixel_stride,
+        float(divisor), _ptr(results, _F64), ctypes.byref(state),
+    )
+    _check(status, "film dmax")
+    return results.copy(), int(state.value)
 
 
 # ---------------------------------------------------------------------------

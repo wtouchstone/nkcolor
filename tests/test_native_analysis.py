@@ -105,12 +105,9 @@ def _grey_frame(rng, count=40000):
 def test_grey_scale_matches_python(native, monkeypatch):
     rng = np.random.default_rng(7)
     frames = [_grey_frame(rng) for _ in range(4)]
-    rendered = [rng.integers(0, 65536, (len(f), 3), dtype=np.uint16) for f in frames]
-    weights = [roll_grey.neutral_weights_codes(r) for r in rendered]
+    weights = [rng.uniform(0.0, 1.0, len(f)) for f in frames]
     scale = roll_grey.grey_scale(frames, weights=weights)
     _python(monkeypatch, roll_grey)
-    for found, r in zip(weights, rendered):
-        assert np.array_equal(found, roll_grey.neutral_weights_codes(r))
     reference = roll_grey.grey_scale(frames, weights=weights)
     assert len(scale.green) == len(reference.green) and scale.frame_count == reference.frame_count
     for name in ("green", "red", "blue", "share"):

@@ -11,8 +11,15 @@ mod dee;
 mod edit;
 mod emulation;
 mod formats;
+mod dust_cnn;
+mod dust_tree;
 mod fringe;
 mod gpu;
+mod heal;
+// Unused re-exports are the vendor's public API (`complete_with`); keep them.
+#[allow(unused_imports)]
+#[path = "../third_party/artcraft-inpaint/inpaint.rs"]
+mod inpaint;
 mod lch;
 mod npy;
 mod parallel;
@@ -22,6 +29,7 @@ mod precalibration;
 mod roll;
 mod rolloff;
 mod slides;
+pub mod stream_scan;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nkcolor_cpu_threads() -> u32 {

@@ -138,22 +138,6 @@ pub unsafe extern "C" fn nkcolor_roll_light(
     0
 }
 
-/// How grey each rendered 16-bit pixel is.
-///
-/// # Safety
-///
-/// `rendered` addresses rows * 3 values and `weights` rows values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nkcolor_roll_neutral_weights(rendered: *const u16, rows: usize, weights: *mut f64) -> i32 {
-    if rendered.is_null() || weights.is_null() {
-        return INVALID_POINTER;
-    }
-    let rendered = unsafe { slice::from_raw_parts(rendered, rows * 3) };
-    let weights = unsafe { slice::from_raw_parts_mut(weights, rows) };
-    roll::neutral_weights(rendered, weights);
-    0
-}
-
 /// The roll's grey scale points.
 ///
 /// # Safety

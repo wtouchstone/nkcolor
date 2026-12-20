@@ -1175,6 +1175,140 @@ pub fn layout(
     })
 }
 
+pub struct TrailingLayout {
+    pub header: Vec<u8>,
+    pub trailer: Vec<u8>,
+}
+
+/// Build a streaming-friendly TIFF layout where raw pixel bytes start at
+/// `data_offset` (16 bytes) and the IFD + tag payloads sit right after the
+/// pixels (`ifd_position = data_offset + nbytes`, word-aligned). This lets a
+/// scanner stream pixels straight to disk during the pass and finalize the
+/// TIFF in < 3 ms with zero file copy, even if the pass finishes short.
+pub fn trailing_layout(
+    height: u64,
+    width: u64,
+    samples: u64,
+    resolution: Option<(u32, u32)>,
+    payload: &[u8],
+    data_offset: u64,
+    big: bool,
+) -> Result<TrailingLayout> {
+    let nbytes = height * width * samples * 2;
+    let ifd_position = data_offset + nbytes + ((data_offset + nbytes) & 1);
+    if !big && (height > u32::MAX as u64 || width > u32::MAX as u64 || ifd_position > u32::MAX as u64) {
+        return Err(Error::value("the image is too large for a classic TIFF"));
+    }
+    let software: &[u8] = b"tifffile.py\0";
+    let (x_resolution, unit) = match resolution {
+        Some(value) => (value, 2u16),
+        None => ((1, 1), 1u16),
+    };
+    let mut tags: Vec<(u16, u16, TagValue)> = vec![
+        (256, 4, TagValue::Long(width as u32)),
+        (257, 4, TagValue::Long(height as u32)),
+        (258, 3, TagValue::Shorts(vec![16; samples as usize])),
+        (259, 3, TagValue::Shorts(vec![1])),
+        (262, 3, TagValue::Shorts(vec![2])),
+        (273, if big { 16 } else { 4 }, TagValue::Offset(data_offset)),
+        (277, 3, TagValue::Shorts(vec![samples as u16])),
+        (278, 4, TagValue::Long(height as u32)),
+        (279, if big { 16 } else { 4 }, TagValue::Offset(nbytes)),
+        (282, 5, TagValue::Rational(x_resolution.0, x_resolution.1)),
+        (283, 5, TagValue::Rational(x_resolution.0, x_resolution.1)),
+        (284, 3, TagValue::Shorts(vec![1])),
+        (296, 3, TagValue::Shorts(vec![unit])),
+        (305, 2, TagValue::Ascii(software)),
+    ];
+    if samples == 4 {
+        tags.push((338, 3, TagValue::Shorts(vec![0])));
+    }
+    if !payload.is_empty() {
+        tags.push((65000, 1, TagValue::Bytes(payload)));
+    }
+    tags.sort_by_key(|tag| tag.0);
+
+    let offset_size: usize = if big { 8 } else { 4 };
+    let little_offset = |value: u64| -> Vec<u8> {
+        if big {
+            value.to_le_bytes().to_vec()
+        } else {
+            (value as u32).to_le_bytes().to_vec()
+        }
+    };
+    let mut ifd: Vec<u8> = Vec::new();
+    if big {
+        ifd.extend_from_slice(&(tags.len() as u64).to_le_bytes());
+    } else {
+        ifd.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+    }
+    let tag_size = if big { 20 } else { 12 };
+    let tag_start = ifd.len();
+    let mut values: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (index, (code, dtype, value)) in tags.iter().enumerate() {
+        let (count, bytes): (u64, Vec<u8>) = match value {
+            TagValue::Shorts(items) => (
+                items.len() as u64,
+                items.iter().flat_map(|item| item.to_le_bytes()).collect(),
+            ),
+            TagValue::Long(item) => (1, item.to_le_bytes().to_vec()),
+            TagValue::Rational(numerator, denominator) => {
+                let mut bytes = numerator.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&denominator.to_le_bytes());
+                (1, bytes)
+            }
+            TagValue::Ascii(text) | TagValue::Bytes(text) => (text.len() as u64, text.to_vec()),
+            TagValue::Offset(item) => (1, little_offset(*item)),
+        };
+        ifd.extend_from_slice(&code.to_le_bytes());
+        ifd.extend_from_slice(&dtype.to_le_bytes());
+        ifd.extend_from_slice(&little_offset(count));
+        let field_position = tag_start + index * tag_size + 4 + offset_size;
+        if bytes.len() <= offset_size {
+            let mut field = bytes.clone();
+            field.resize(offset_size, 0);
+            ifd.extend_from_slice(&field);
+        } else {
+            ifd.extend_from_slice(&vec![0u8; offset_size]);
+            values.push((field_position, bytes));
+        }
+    }
+    ifd.extend_from_slice(&vec![0u8; offset_size]);
+    for (field_position, bytes) in values {
+        let mut position = ifd.len();
+        if position % 2 == 1 {
+            ifd.push(0);
+            position += 1;
+        }
+        let pointer = little_offset(ifd_position + position as u64);
+        ifd[field_position..field_position + offset_size].copy_from_slice(&pointer);
+        ifd.extend_from_slice(&bytes);
+    }
+    if ifd.len() % 2 == 1 {
+        ifd.push(0);
+    }
+    if !big && ifd_position + ifd.len() as u64 > u32::MAX as u64 {
+        return Err(Error::value("the image is too large for a classic TIFF"));
+    }
+
+    let mut header = Vec::with_capacity(data_offset as usize);
+    if big {
+        header.extend_from_slice(b"II\x2b\x00\x08\x00\x00\x00");
+        header.extend_from_slice(&ifd_position.to_le_bytes());
+    } else {
+        header.extend_from_slice(b"II\x2a\x00");
+        header.extend_from_slice(&(ifd_position as u32).to_le_bytes());
+    }
+    header.resize(data_offset as usize, 0);
+
+    let mut trailer = Vec::with_capacity(ifd.len() + 1);
+    if ((data_offset + nbytes) & 1) == 1 {
+        trailer.push(0);
+    }
+    trailer.extend_from_slice(&ifd);
+    Ok(TrailingLayout { header, trailer })
+}
+
 
 #[cfg(test)]
 mod tests {

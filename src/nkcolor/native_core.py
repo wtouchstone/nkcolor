@@ -49,7 +49,6 @@ _ANALYSIS_FUNCTIONS = (
     "nkcolor_banding_measure",
     "nkcolor_banding_apply",
     "nkcolor_roll_light",
-    "nkcolor_roll_neutral_weights",
     "nkcolor_roll_grey_scale",
     "nkcolor_roll_slope_factors",
     "nkcolor_code_counts_rgb16",
@@ -363,6 +362,10 @@ class NativeCore:
         self.fringe = getattr(self.library, "nkcolor_fringe_measure", None) is not None
         if self.fringe:
             self._bind_fringe()
+        # Optical dust/heal fill (2026-12-16). Vendored PatchMatch.
+        self.heal = getattr(self.library, "nkcolor_heal_patchmatch", None) is not None
+        if self.heal:
+            self._bind_heal()
         # Packed TIFF reader and writer, member cache and verification
         # receipts (2026-11-11). The server has no Python path for them.
         self._require(_FORMATS_FUNCTIONS)
@@ -408,6 +411,337 @@ class NativeCore:
             function = getattr(self.library, name)
             function.argtypes = argtypes
             function.restype = ctypes.c_int
+
+    def _bind_heal(self) -> None:
+        size = ctypes.c_size_t
+        self.library.nkcolor_heal_patchmatch.argtypes = (
+            _F32_POINTER, _U8_POINTER, size, size, size, size)
+        self.library.nkcolor_heal_patchmatch.restype = ctypes.c_int
+        self.refine_dust = getattr(self.library, "nkcolor_refine_dust_mask", None) is not None
+        if self.refine_dust:
+            self.library.nkcolor_refine_dust_mask.argtypes = (
+                _U16_POINTER, _U8_POINTER, _U8_POINTER,
+                size, size, size,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            )
+            self.library.nkcolor_refine_dust_mask.restype = ctypes.c_int
+        self.refine_dust_with_stride = (
+            getattr(self.library, "nkcolor_refine_dust_mask_with_stride", None) is not None
+        )
+        if self.refine_dust_with_stride:
+            self.library.nkcolor_refine_dust_mask_with_stride.argtypes = (
+                _U16_POINTER, _U8_POINTER, _U8_POINTER,
+                size, size, size,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float, size,
+            )
+            self.library.nkcolor_refine_dust_mask_with_stride.restype = ctypes.c_int
+        self.detect_optical = getattr(self.library, "nkcolor_detect_optical_dust", None) is not None
+        if self.detect_optical:
+            self.library.nkcolor_detect_optical_dust.argtypes = (
+                _U16_POINTER, size, size, size, _U8_POINTER,
+            )
+            self.library.nkcolor_detect_optical_dust.restype = ctypes.c_int
+        self.detect_optical_with_dmax = (
+            getattr(self.library, "nkcolor_detect_optical_dust_with_dmax", None) is not None
+        )
+        if self.detect_optical_with_dmax:
+            self.library.nkcolor_detect_optical_dust_with_dmax.argtypes = (
+                _U16_POINTER, size, size, size, ctypes.c_float, _U8_POINTER,
+            )
+            self.library.nkcolor_detect_optical_dust_with_dmax.restype = ctypes.c_int
+        self.detect_optical_ml = (
+            getattr(self.library, "nkcolor_detect_optical_dust_ml", None) is not None
+        )
+        if self.detect_optical_ml:
+            self.library.nkcolor_detect_optical_dust_ml.argtypes = (
+                _U16_POINTER, size, size, size, _U8_POINTER,
+            )
+            self.library.nkcolor_detect_optical_dust_ml.restype = ctypes.c_int
+        self.detect_optical_ml_with_dmax = (
+            getattr(self.library, "nkcolor_detect_optical_dust_ml_with_dmax", None) is not None
+        )
+        if self.detect_optical_ml_with_dmax:
+            self.library.nkcolor_detect_optical_dust_ml_with_dmax.argtypes = (
+                _U16_POINTER, size, size, size, ctypes.c_float, _U8_POINTER,
+            )
+            self.library.nkcolor_detect_optical_dust_ml_with_dmax.restype = ctypes.c_int
+        self.nearest_shift = getattr(self.library, "nkcolor_nearest_clean_shift", None) is not None
+        if self.nearest_shift:
+            self.library.nkcolor_nearest_clean_shift.argtypes = (
+                _U8_POINTER, _U8_POINTER, size, size, size,
+                ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+            )
+            self.library.nkcolor_nearest_clean_shift.restype = ctypes.c_int
+        self.heal_optical_fn = getattr(self.library, "nkcolor_heal_optical", None) is not None
+        if self.heal_optical_fn:
+            self.library.nkcolor_heal_optical.argtypes = (
+                _U16_POINTER, _U8_POINTER, size, size, size,
+            )
+            self.library.nkcolor_heal_optical.restype = ctypes.c_int
+        self.dilate_mask_cross_fn = (
+            getattr(self.library, "nkcolor_dilate_mask_cross", None) is not None
+        )
+        if self.dilate_mask_cross_fn:
+            self.library.nkcolor_dilate_mask_cross.argtypes = (
+                _U8_POINTER, _U8_POINTER, size, size, size,
+            )
+            self.library.nkcolor_dilate_mask_cross.restype = ctypes.c_int
+        self.apply_healed_roi_fn = (
+            getattr(self.library, "nkcolor_apply_healed_roi_to_preview", None) is not None
+        )
+        if self.apply_healed_roi_fn:
+            self.library.nkcolor_apply_healed_roi_to_preview.argtypes = (
+                _U16_POINTER, _U16_POINTER,
+                size, size, size, size, size,
+                size, size,
+                _U16_POINTER, size, size, size,
+            )
+            self.library.nkcolor_apply_healed_roi_to_preview.restype = ctypes.c_int
+
+    def detect_optical_dust(
+        self, rgb: np.ndarray, *, dmax_ceiling: Optional[float] = None
+    ) -> np.ndarray:
+        """Detect optical dust and hairs across the full frame in Rust."""
+        if not getattr(self, "detect_optical", False):
+            raise RuntimeError("native detect_optical_dust is not available")
+        source = np.ascontiguousarray(rgb, dtype=np.uint16)
+        if source.ndim != 3 or source.shape[2] < 3:
+            raise ValueError("the dust source must be a uint16 RGB image")
+        out = np.zeros(source.shape[:2], dtype=np.uint8)
+        dmax = float(dmax_ceiling) if dmax_ceiling is not None else 0.0
+        if dmax > 0.0 and getattr(self, "detect_optical_with_dmax", False):
+            status = self.library.nkcolor_detect_optical_dust_with_dmax(
+                source.ctypes.data_as(_U16_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                ctypes.c_float(dmax),
+                out.ctypes.data_as(_U8_POINTER),
+            )
+        else:
+            status = self.library.nkcolor_detect_optical_dust(
+                source.ctypes.data_as(_U16_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                out.ctypes.data_as(_U8_POINTER),
+            )
+        if status != 0:
+            raise RuntimeError(f"native detect_optical_dust failed with status {status}")
+        return out.astype(bool)
+
+    def detect_optical_dust_ml(
+        self, rgb: np.ndarray, *, dmax_ceiling: Optional[float] = None
+    ) -> np.ndarray:
+        """Detect optical dust and hairs across the full frame using the v5 Tier-2 Cascade (`NKDTRE05` + `NKDCNN05`) in Rust."""
+        if not getattr(self, "detect_optical_ml", False):
+            raise RuntimeError("native detect_optical_dust_ml is not available")
+        source = np.ascontiguousarray(rgb, dtype=np.uint16)
+        if source.ndim != 3 or source.shape[2] < 3:
+            raise ValueError("the dust source must be a uint16 RGB image")
+        out = np.zeros(source.shape[:2], dtype=np.uint8)
+        dmax = float(dmax_ceiling) if dmax_ceiling is not None else 0.0
+        if dmax > 0.0 and getattr(self, "detect_optical_ml_with_dmax", False):
+            status = self.library.nkcolor_detect_optical_dust_ml_with_dmax(
+                source.ctypes.data_as(_U16_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                ctypes.c_float(dmax),
+                out.ctypes.data_as(_U8_POINTER),
+            )
+        else:
+            status = self.library.nkcolor_detect_optical_dust_ml(
+                source.ctypes.data_as(_U16_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                out.ctypes.data_as(_U8_POINTER),
+            )
+        if status != 0:
+            raise RuntimeError(f"native detect_optical_dust_ml failed with status {status}")
+        return out.astype(bool)
+
+    def refine_dust_mask(
+        self,
+        rgb: np.ndarray,
+        painted: np.ndarray,
+        sign: float = 1.0,
+        seed_bar: float = 2.6,
+        grow_floor: float = 1.55,
+        full_long_edge: int = 0,
+    ) -> np.ndarray:
+        """Snap user-painted dust hint pixels to dust/hair edges in Rust."""
+        if not getattr(self, "refine_dust", False):
+            raise RuntimeError("native refine_dust_mask is not available")
+        source = np.ascontiguousarray(rgb, dtype=np.uint16)
+        if source.ndim != 3 or source.shape[2] < 3:
+            raise ValueError("the dust source must be a uint16 RGB image")
+        mask = np.ascontiguousarray(painted, dtype=np.uint8)
+        if mask.shape != source.shape[:2]:
+            raise ValueError("the painted mask must match the image height and width")
+        out = np.zeros(mask.shape, dtype=np.uint8)
+        if not mask.any():
+            return out.astype(bool)
+        edge = int(full_long_edge or 0)
+        if edge > 0 and getattr(self, "refine_dust_with_stride", False):
+            status = self.library.nkcolor_refine_dust_mask_with_stride(
+                source.ctypes.data_as(_U16_POINTER),
+                mask.ctypes.data_as(_U8_POINTER),
+                out.ctypes.data_as(_U8_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                float(sign),
+                float(seed_bar),
+                float(grow_floor),
+                edge,
+            )
+        else:
+            status = self.library.nkcolor_refine_dust_mask(
+                source.ctypes.data_as(_U16_POINTER),
+                mask.ctypes.data_as(_U8_POINTER),
+                out.ctypes.data_as(_U8_POINTER),
+                source.shape[0],
+                source.shape[1],
+                source.shape[2],
+                float(sign),
+                float(seed_bar),
+                float(grow_floor),
+            )
+        if status:
+            raise RuntimeError(f"native dust mask refinement failed with status {status}")
+        return out.astype(bool)
+
+    def nearest_clean_shift(
+        self, clean: np.ndarray, hole: np.ndarray, limit: int = 60
+    ) -> Optional[Tuple[int, int]]:
+        """Find the nearest (dy, dx) offset in Rust that covers ``hole`` with ``clean``."""
+        if not getattr(self, "nearest_shift", False):
+            return None
+        clean_u8 = np.ascontiguousarray(clean, dtype=np.uint8)
+        hole_u8 = np.ascontiguousarray(hole, dtype=np.uint8)
+        if clean_u8.shape != hole_u8.shape or clean_u8.ndim != 2:
+            raise ValueError("clean and hole must share a 2D shape")
+        dy = ctypes.c_int32()
+        dx = ctypes.c_int32()
+        status = self.library.nkcolor_nearest_clean_shift(
+            clean_u8.ctypes.data_as(_U8_POINTER),
+            hole_u8.ctypes.data_as(_U8_POINTER),
+            clean_u8.shape[0],
+            clean_u8.shape[1],
+            int(limit),
+            ctypes.byref(dy),
+            ctypes.byref(dx),
+        )
+        if status == 0:
+            return int(dy.value), int(dx.value)
+        return None
+
+    def heal_optical(self, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Run full optical dust heal (dilation, PatchMatch, grain) in Rust."""
+        if not getattr(self, "heal_optical_fn", False):
+            raise RuntimeError("native nkcolor_heal_optical is not available")
+        out = np.ascontiguousarray(rgb, dtype=np.uint16).copy()
+        if out.ndim != 3 or out.shape[2] < 3:
+            raise ValueError("the heal image must be a uint16 RGB image")
+        mask_u8 = np.ascontiguousarray(mask, dtype=np.uint8)
+        if mask_u8.shape != out.shape[:2]:
+            raise ValueError("the heal mask must match the image height and width")
+        if not mask_u8.any():
+            return out
+        status = self.library.nkcolor_heal_optical(
+            out.ctypes.data_as(_U16_POINTER),
+            mask_u8.ctypes.data_as(_U8_POINTER),
+            out.shape[0],
+            out.shape[1],
+            out.shape[2],
+        )
+        if status:
+            raise RuntimeError(f"native heal_optical failed with status {status}")
+        return out
+
+    def dilate_mask_cross(self, mask: np.ndarray, iterations: int = 2) -> np.ndarray:
+        """Apply 3x3 cross dilation to a 2D bool/uint8 mask in Rust."""
+        if not getattr(self, "dilate_mask_cross_fn", False):
+            raise RuntimeError("native nkcolor_dilate_mask_cross is not available")
+        mask_u8 = np.ascontiguousarray(mask, dtype=np.uint8)
+        if mask_u8.ndim != 2:
+            raise ValueError("the dilation mask must be 2D")
+        out = np.zeros_like(mask_u8)
+        if not mask_u8.any():
+            return out.astype(bool)
+        status = self.library.nkcolor_dilate_mask_cross(
+            mask_u8.ctypes.data_as(_U8_POINTER),
+            out.ctypes.data_as(_U8_POINTER),
+            mask_u8.shape[0],
+            mask_u8.shape[1],
+            int(iterations),
+        )
+        if status:
+            raise RuntimeError(f"native dilate_mask_cross failed with status {status}")
+        return out.astype(bool)
+
+    def apply_healed_roi_to_preview(
+        self,
+        orig_roi: np.ndarray,
+        healed_roi: np.ndarray,
+        roi_y0: int,
+        roi_x0: int,
+        full_shape: Tuple[int, int],
+        preview: np.ndarray,
+    ) -> np.ndarray:
+        """Project a full-res healed ROI delta into ``preview`` in place in Rust."""
+        if not getattr(self, "apply_healed_roi_fn", False):
+            raise RuntimeError("native nkcolor_apply_healed_roi_to_preview is not available")
+        orig = np.ascontiguousarray(orig_roi, dtype=np.uint16)
+        healed = np.ascontiguousarray(healed_roi, dtype=np.uint16)
+        prev = np.ascontiguousarray(preview, dtype=np.uint16)
+        if orig.shape != healed.shape or orig.ndim != 3 or orig.shape[2] < 3:
+            raise ValueError("orig_roi and healed_roi must be matching uint16 RGB images")
+        if prev.ndim != 3 or prev.shape[2] < 3:
+            raise ValueError("preview must be a uint16 RGB image")
+        status = self.library.nkcolor_apply_healed_roi_to_preview(
+            orig.ctypes.data_as(_U16_POINTER),
+            healed.ctypes.data_as(_U16_POINTER),
+            int(roi_y0),
+            int(roi_x0),
+            orig.shape[0],
+            orig.shape[1],
+            orig.shape[2],
+            int(full_shape[0]),
+            int(full_shape[1]),
+            prev.ctypes.data_as(_U16_POINTER),
+            prev.shape[0],
+            prev.shape[1],
+            prev.shape[2],
+        )
+        if status:
+            raise RuntimeError(f"native apply_healed_roi_to_preview failed with status {status}")
+        return prev
+
+    def heal_patchmatch(self, image: np.ndarray, hole: np.ndarray) -> np.ndarray:
+        """Fill the hole pixels of float32 RGB ``image`` with PatchMatch.
+
+        ``hole`` is a uint8 mask of the same height and width, nonzero to
+        rebuild. Returns a new array; ``image`` is unchanged."""
+        source = np.ascontiguousarray(image, dtype=np.float32)
+        if source.ndim != 3 or source.shape[2] < 3:
+            raise ValueError("the heal source must be a float32 RGB image")
+        mask = np.ascontiguousarray(hole, dtype=np.uint8)
+        if mask.shape != source.shape[:2]:
+            raise ValueError("the heal mask must match the image height and width")
+        if not mask.any():
+            return source.copy()
+        out = source.copy()
+        status = self.library.nkcolor_heal_patchmatch(
+            out.ctypes.data_as(_F32_POINTER), mask.ctypes.data_as(_U8_POINTER),
+            out.shape[0], out.shape[1],
+            out.strides[0] // 4, out.strides[1] // 4,
+        )
+        if status:
+            raise RuntimeError(f"native heal fill failed with status {status}")
+        return out
 
     def _bind_formats(self) -> None:
         self.library.nkcolor_formats_version.restype = ctypes.c_uint32
@@ -486,7 +820,6 @@ class NativeCore:
                 _F64_POINTER),
             "nkcolor_roll_light": (
                 _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER, u8, _F64_POINTER),
-            "nkcolor_roll_neutral_weights": (_U16_POINTER, size, _F64_POINTER),
             "nkcolor_roll_grey_scale": (
                 _F64_POINTER, _F64_POINTER, _USIZE_POINTER, size, _F64_POINTER,
                 _USIZE_POINTER, _USIZE_POINTER),
@@ -498,6 +831,23 @@ class NativeCore:
             function = getattr(self.library, name)
             function.argtypes = argtypes
             function.restype = ctypes.c_int
+
+        # Single-pass sequential streaming TIFF reader (stream_scan.rs).
+        if hasattr(self.library, "nkcolor_stream_read_tiff"):
+            self.library.nkcolor_stream_read_tiff.argtypes = (
+                ctypes.c_char_p, size, size, size, ctypes.c_uint8,
+            )
+            self.library.nkcolor_stream_read_tiff.restype = ctypes.c_void_p
+            self.library.nkcolor_stream_read_tiff_meta.argtypes = (
+                ctypes.c_void_p, _USIZE_POINTER, _F64_POINTER, ctypes.c_char_p,
+            )
+            self.library.nkcolor_stream_read_tiff_meta.restype = ctypes.c_int
+            self.library.nkcolor_stream_read_tiff_copy.argtypes = (
+                ctypes.c_void_p, _U16_POINTER, size, _U16_POINTER, size,
+            )
+            self.library.nkcolor_stream_read_tiff_copy.restype = ctypes.c_int
+            self.library.nkcolor_stream_read_tiff_free.argtypes = (ctypes.c_void_p,)
+            self.library.nkcolor_stream_read_tiff_free.restype = None
 
     @staticmethod
     def _u16_pointer(value: np.ndarray):
@@ -654,16 +1004,6 @@ class NativeCore:
         if status:
             raise ValueError("every frame needs picture pixels")
         return shifts, tungsten.astype(bool), float(cut.value)
-
-    def roll_neutral_weights(self, rendered: np.ndarray) -> np.ndarray:
-        rows = np.ascontiguousarray(rendered, dtype=np.uint16).reshape(-1, 3)
-        weights = np.empty(len(rows), dtype=np.float64)
-        status = self.library.nkcolor_roll_neutral_weights(
-            self._u16_pointer(rows), len(rows), weights.ctypes.data_as(_F64_POINTER)
-        )
-        if status:
-            raise RuntimeError(f"native neutral weights failed with status {status}")
-        return weights
 
     _GREY_ERRORS = {
         3: "the roll has no picture pixels to analyze",
@@ -1342,6 +1682,79 @@ def get_native_core(step: Optional[str] = None) -> Optional[NativeCore]:
 def reset_for_tests() -> None:
     """Load the library again on the next call. For tests only."""
     native_load.cache_clear()
+
+
+def stream_read_tiff(
+    path: Path | str,
+    *,
+    display_long_edge: int = 600,
+    editor_long_edge: int = 2000,
+    compute_sha256: bool = False,
+) -> Optional[Dict[str, object]]:
+    """Read a TIFF in ONE sequential Rust pass (~8 MB RAM, HDD-safe).
+
+    Returns ``None`` if the native library is unavailable or the TIFF layout is
+    unsupported (for example planar TIFFs), allowing callers to fall back.
+    """
+    core = native_load().core
+    if core is None or not hasattr(core.library, "nkcolor_stream_read_tiff"):
+        return None
+    path_bytes = str(Path(path)).encode("utf-8")
+    handle = core.library.nkcolor_stream_read_tiff(
+        path_bytes,
+        len(path_bytes),
+        int(max(0, display_long_edge)),
+        int(max(0, editor_long_edge)),
+        1 if compute_sha256 else 0,
+    )
+    if not handle:
+        return None
+    try:
+        dims = np.zeros(7, dtype=np.uintp)
+        base = np.zeros(4, dtype=np.float64)
+        sha_buf = ctypes.create_string_buffer(65)
+        status = core.library.nkcolor_stream_read_tiff_meta(
+            handle,
+            dims.ctypes.data_as(_USIZE_POINTER),
+            base.ctypes.data_as(_F64_POINTER),
+            sha_buf,
+        )
+        if status != 0:
+            return None
+        width, height, channels, disp_w, disp_h, ed_w, ed_h = (int(v) for v in dims)
+        display_rgb = (
+            np.empty((disp_h, disp_w, 3), dtype=np.uint16)
+            if disp_w > 0 and disp_h > 0
+            else None
+        )
+        editor_rgb = (
+            np.empty((ed_h, ed_w, 3), dtype=np.uint16)
+            if ed_w > 0 and ed_h > 0
+            else None
+        )
+        disp_ptr = display_rgb.ctypes.data_as(_U16_POINTER) if display_rgb is not None else ctypes.cast(0, _U16_POINTER)
+        ed_ptr = editor_rgb.ctypes.data_as(_U16_POINTER) if editor_rgb is not None else ctypes.cast(0, _U16_POINTER)
+        status = core.library.nkcolor_stream_read_tiff_copy(
+            handle,
+            disp_ptr,
+            0 if display_rgb is None else display_rgb.size,
+            ed_ptr,
+            0 if editor_rgb is None else editor_rgb.size,
+        )
+        if status != 0:
+            return None
+        return {
+            "width": width,
+            "height": height,
+            "channels": channels,
+            "display": display_rgb,
+            "editor": editor_rgb,
+            "film_base": [float(base[0]), float(base[1]), float(base[2])],
+            "film_base_clipped": bool(base[3] != 0.0),
+            "pixel_sha256": sha_buf.value.decode("ascii", errors="ignore"),
+        }
+    finally:
+        core.library.nkcolor_stream_read_tiff_free(handle)
 
 
 def native_status() -> Dict[str, object]:

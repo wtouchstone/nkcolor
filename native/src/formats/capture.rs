@@ -232,13 +232,24 @@ pub fn pack(request: &PackRequest, report: &mut dyn FnMut(f64, &str) -> Result<(
             report(0.30, "interleaving infrared")?;
         }
         let mut rows = CaptureRows::new(&mut rgb, infrared.as_mut());
+        let mut last_percent: u32 = 0;
+        let mut write_progress = |fraction: f64| {
+            if fraction <= 0.0 || fraction >= 1.0 {
+                return;
+            }
+            let percent = (fraction * 100.0).clamp(1.0, 99.0) as u32;
+            if percent >= last_percent + 5 {
+                last_percent = percent;
+                let _ = report(0.30 + fraction * 0.14, "writing packed TIFF");
+            }
+        };
         packed::write_packed(
             &temporary,
             &mut rows,
             &entries,
             &mut descriptor,
             scan_dpi.as_ref(),
-            &mut |_fraction| {},
+            &mut write_progress,
         )?;
         if infrared.is_some() {
             report(0.45, "interleaved infrared")?;

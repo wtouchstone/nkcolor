@@ -79,6 +79,8 @@ TUNGSTEN_ON_DAYLIGHT = tuple(-v for v in DAYLIGHT_ON_TUNGSTEN)
 
 FILM_TYPES = ("c41", "ecn2")
 LIGHTS = ("daylight", "tungsten")
+SLOPE_MODES = ("nikon_c41", "ecn2", "measured")
+LIGHT_BALANCES = ("off", "daylight", "tungsten")
 #: A frame's light (user direction, 2026-11-18: "our 4 settings plus a 5th
 #: exclude from neutralize setting"). An excluded frame gets no light shift.
 FRAME_LIGHTS = ("daylight", "tungsten", "flash", "overcast")
@@ -128,19 +130,28 @@ class ProcessCorrection:
     """
 
     film_base: bool = False
+    anchor_black: bool = False
     factors: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     shift: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @property
     def active(self) -> bool:
-        return self.film_base or any(f != 1.0 for f in self.factors) or any(s != 0.0 for s in self.shift)
+        return (
+            self.film_base
+            or self.anchor_black
+            or any(f != 1.0 for f in self.factors)
+            or any(s != 0.0 for s in self.shift)
+        )
 
     def to_mapping(self) -> dict:
-        return {
+        value = {
             "film_base": bool(self.film_base),
             "factors": [round(float(v), 9) for v in self.factors],
             "shift": [round(float(v), 9) for v in self.shift],
         }
+        if self.anchor_black:
+            value["anchor_black"] = True
+        return value
 
     def fingerprint(self) -> str:
         return json.dumps(self.to_mapping(), sort_keys=True)
@@ -173,10 +184,44 @@ def for_frame(
         shift = tuple(-v for v in chart_light_change(frame_light, balance))
     return ProcessCorrection(
         film_base=ecn2 or (film_type == "c41" and bool(ecn2_development)),
+        anchor_black=ecn2 or (film_type == "c41" and bool(ecn2_development)),
         factors=(
             (ECN2_SLOPE_FACTORS if slope_factors is None else tuple(float(v) for v in slope_factors))
             if ecn2 else (1.0, 1.0, 1.0)
         ),
+        shift=tuple(float(v) for v in shift),
+    )
+
+
+def for_settings(
+    align_base: bool,
+    anchor_black: bool,
+    slopes: str,
+    light_balance: str,
+    frame_light,
+) -> ProcessCorrection:
+    """Build one frame's process correction from explicit outcome settings.
+
+    ``align_base`` shifts the roll film base onto Nikon's expected C-41 grey
+    line. ``anchor_black`` passes that roll base to Nikon's frame setup as the
+    black point. ``slopes`` is one of ``SLOPE_MODES`` ("nikon_c41", "ecn2", or
+    "measured"); only "ecn2" applies the fixed linear slope stretch so
+    "measured" never double-stacks a linear stretch on top of Neutralize's
+    density curves. ``light_balance`` is "off", "daylight", or "tungsten".
+    """
+    if slopes not in SLOPE_MODES:
+        raise ValueError("channel slopes must be nikon_c41, ecn2 or measured")
+    if light_balance not in LIGHT_BALANCES:
+        raise ValueError("film light balance must be off, daylight or tungsten")
+    if frame_light is not None and frame_light != EXCLUDE and frame_light not in FRAME_LIGHTS:
+        raise ValueError("the frame light must be daylight, tungsten, flash, overcast or exclude")
+    shift = (0.0, 0.0, 0.0)
+    if light_balance != "off" and frame_light in FRAME_LIGHTS:
+        shift = tuple(-v for v in chart_light_change(frame_light, light_balance))
+    return ProcessCorrection(
+        film_base=bool(align_base),
+        anchor_black=bool(anchor_black),
+        factors=ECN2_SLOPE_FACTORS if slopes == "ecn2" else (1.0, 1.0, 1.0),
         shift=tuple(float(v) for v in shift),
     )
 
@@ -346,6 +391,7 @@ def black_point(correction: ProcessCorrection, master, templates, builder_base) 
 def from_mapping(value: Mapping[str, object]) -> ProcessCorrection:
     return ProcessCorrection(
         film_base=bool(value.get("film_base", False)),
+        anchor_black=bool(value.get("anchor_black", False)),
         factors=tuple(float(v) for v in value.get("factors", (1.0, 1.0, 1.0))),
         shift=tuple(float(v) for v in value.get("shift", (0.0, 0.0, 0.0))),
     )
@@ -366,14 +412,17 @@ __all__ = [
     "nikon_slope_ratios",
     "FAR_FROM_GREY_LINE",
     "FILM_TYPES",
+    "LIGHT_BALANCES",
     "LIGHTS",
     "LIGHT_CHANGE",
     "ProcessCorrection",
+    "SLOPE_MODES",
     "TUNGSTEN_ON_DAYLIGHT",
     "black_point",
     "chart_light_change",
     "fit_warning",
     "for_frame",
+    "for_settings",
     "from_mapping",
     "moves",
     "tables",

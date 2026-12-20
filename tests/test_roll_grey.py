@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from nkcolor import roll_grey
-from nkcolor.roll_grey import GreyScale, grey_scale, neutral_weights
+from nkcolor.roll_grey import GreyScale, grey_scale
 
 
 def _red_axis(green):
@@ -111,21 +111,6 @@ def test_weights_follow_the_grey_when_a_warm_population_runs_through_every_densi
     assert np.max(np.abs(np.asarray(weighted.blue)[inner] - _blue_axis(green[inner]))) < 0.03
     with pytest.raises(ValueError):
         grey_scale(frames, weights=[w[:-1] for w in weights])
-
-
-def test_neutral_weights_favour_grey_and_skip_clipped_or_dark_pixels():
-    rows = np.array([
-        [0.5, 0.5, 0.5],      # grey
-        [0.55, 0.5, 0.46],    # warm
-        [0.9, 0.5, 0.2],      # orange
-        [0.99, 0.99, 0.99],   # clipped
-        [0.01, 0.01, 0.01],   # too dark
-    ])
-    w = neutral_weights(rows)
-    assert w[0] == pytest.approx(1.0)
-    assert 0.2 < w[1] < 0.8
-    assert w[2] < 0.01
-    assert w[3] == 0.0 and w[4] == 0.0
 
 
 def test_the_neutral_gate_keeps_the_pixels_nikons_analyzer_keeps():

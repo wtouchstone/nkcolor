@@ -47,12 +47,6 @@ GREY_CURVE_ASSET = (
 TOE_DENSITY = 0.01
 FS16 = 65535
 
-# Film base finder constants (ported from ecn2.filmbase).
-BLOCK_DIVISOR = 400
-MIN_BLOCK = 4
-TOP_FRACTION = 0.3
-RAILED_BLOCK = 0.25
-
 
 def normalize_light(value: object) -> str:
     text = str(value if value is not None else "tungsten").strip().lower()
@@ -194,38 +188,17 @@ def apply_lut(pixels: np.ndarray, tables: np.ndarray) -> np.ndarray:
 
 
 def find_film_base(linear: np.ndarray) -> np.ndarray:
-    """Return each channel's film base as a linear value in [0, 1].
+    """Return each channel's film base as a linear value in [0, 1]."""
+    from . import roll_negative
 
-    Ported from ``ecn2.filmbase.find``. No pixel can be less dense than film
-    base in any channel, so blocks are ranked by their weakest channel against
-    that channel's own headroom. The image must be the uncropped scan, which
-    holds the unexposed strip at the frame edge. Saturated blocks (holes,
-    bare light) are dropped before ranking.
-    """
-    a = np.asarray(linear, dtype=np.float64)[..., :3]
-    h, w = a.shape[:2]
-    n = max(MIN_BLOCK, int(round(min(h, w) / BLOCK_DIVISOR)))
-    a = a[: h // n * n, : w // n * n]
-    ceiling = a.reshape(-1, 3).max(axis=0)
-    blocks = a.reshape(h // n, n, w // n, n, 3)
-    means = blocks.mean(axis=(1, 3)).reshape(-1, 3)
-    railed = (blocks >= ceiling.reshape(1, 1, 1, 1, 3) - 1e-12).any(-1).mean(axis=(1, 3)).reshape(-1)
-    if means.shape[0] < 20:
-        return ceiling
-    ref = np.percentile(means, 99.9, axis=0)
-    rank = (means / np.maximum(ref, 1e-9)).min(axis=1)
-    usable = railed <= RAILED_BLOCK
-    if usable.sum() >= 50:
-        keep = usable & (rank >= np.percentile(rank[usable], 100 - TOP_FRACTION))
-    else:
-        keep = rank >= np.percentile(rank, 100 - TOP_FRACTION)
-    return np.median(means[keep], axis=0)
+    return roll_negative.find_film_base(linear).value
 
 
 def film_base_density(source16: np.ndarray) -> np.ndarray:
     """Film base density, -log10(linear), of a 16-bit uncropped scan."""
-    linear = np.asarray(source16, dtype=np.float64)[..., :3] / FS16
-    base = find_film_base(linear)
+    from . import roll_negative
+
+    base = roll_negative.find_film_base_codes(source16).value
     return -np.log10(np.clip(base, 1.0 / FS16, 1.0))
 
 

@@ -109,10 +109,6 @@ fn python_round(value: f64) -> i64 {
     value.round_ties_even() as i64
 }
 
-const FS16: f64 = 65535.0;
-const RENDER_LOW: f64 = 0.03;
-const RENDER_HIGH: f64 = 0.97;
-const NEUTRAL_SIGMA: f64 = 0.2;
 const GROUPS: usize = 32;
 const GREEN_PERCENTILES: (f64, f64) = (0.5, 99.5);
 const OFFSET_LIMIT: f64 = 1.2;
@@ -121,23 +117,6 @@ const SMOOTH_CELLS: f64 = 2.0;
 const REFINE_RADIUS: f64 = 0.04;
 const MIN_GROUP_SHARE: f64 = 0.002;
 const STEP_CELLS: isize = 3;
-
-/// `roll_grey.neutral_weights` of rendered 16-bit rows.
-pub fn neutral_weights(rendered: &[u16], out: &mut [f64]) {
-    let denominator = 2.0 * (NEUTRAL_SIGMA * NEUTRAL_SIGMA);
-    for (row, weight) in rendered.chunks_exact(3).zip(out.iter_mut()) {
-        let rgb = [row[0] as f64 / FS16, row[1] as f64 / FS16, row[2] as f64 / FS16];
-        let usable = rgb.iter().all(|v| *v > RENDER_LOW && *v < RENDER_HIGH);
-        let safe = [rgb[0].max(1e-4), rgb[1].max(1e-4), rgb[2].max(1e-4)];
-        let red = (safe[0] / safe[1]).log2();
-        let blue = (safe[2] / safe[1]).log2();
-        *weight = if usable {
-            (-(red * red + blue * blue) / denominator).exp()
-        } else {
-            0.0
-        };
-    }
-}
 
 pub enum GreyError {
     NoPixels,

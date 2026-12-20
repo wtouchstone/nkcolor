@@ -199,27 +199,6 @@ def nikon_gate_exposure(captured, meter, startup, profile) -> np.ndarray:
     return meter / captured * np.asarray(profile.analyzer_exposure(startup, meter), dtype=np.float64)
 
 
-def neutral_weights_codes(rendered16: np.ndarray) -> np.ndarray:
-    """``neutral_weights`` of rendered 16-bit rows (``rendered16 / FS16``)."""
-    native = _native()
-    if native is not None:
-        return native.roll_neutral_weights(rendered16)
-    return neutral_weights(np.asarray(rendered16) / FS16)
-
-
-def neutral_weights(rendered: np.ndarray) -> np.ndarray:
-    """How grey each rendered pixel is: 1 at neutral, falling with color.
-
-    ``rendered`` holds one RGB row per pixel, from 0 to 1, after the inversion.
-    """
-    rgb = np.asarray(rendered, dtype=np.float64).reshape(-1, 3)
-    usable = np.all((rgb > RENDER_RANGE[0]) & (rgb < RENDER_RANGE[1]), axis=1)
-    safe = np.maximum(rgb, 1e-4)
-    red = np.log2(safe[:, 0] / safe[:, 1])
-    blue = np.log2(safe[:, 2] / safe[:, 1])
-    return np.where(usable, np.exp(-(red ** 2 + blue ** 2) / (2 * NEUTRAL_SIGMA ** 2)), 0.0)
-
-
 @dataclass(frozen=True)
 class GreyScale:
     """The grey scale of one roll, as density above film base."""
@@ -274,16 +253,24 @@ class GreyScale:
 
 
 def picture_density(
-    source16: np.ndarray, exposures: Sequence[float], base: np.ndarray
+    source16: np.ndarray,
+    exposures: Sequence[float],
+    base: np.ndarray,
+    analysis_rect: Optional[Sequence[float]] = None,
 ) -> np.ndarray:
     """Picture pixels as density above film base, one row per pixel."""
-    pixels, keep = picture_rows(source16)
+    pixels, keep = picture_rows(source16, analysis_rect=analysis_rect)
     return roll_negative.normalized_density(pixels[keep] / FS16, exposures) - base.reshape(1, 3)
 
 
-def picture_rows(source16: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def picture_rows(
+    source16: np.ndarray,
+    analysis_rect: Optional[Sequence[float]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """The picture's pixels, one row each, and which of them can be read."""
-    pixels = roll_negative.picture(np.asarray(source16)[..., :3]).reshape(-1, 3)
+    pixels = roll_negative.picture(
+        np.asarray(source16)[..., :3], analysis_rect=analysis_rect
+    ).reshape(-1, 3)
     pixels = pixels.astype(np.float64)
     keep = np.all((pixels > LOW_CODE) & (pixels < HIGH_CODE), axis=1)
     return pixels, keep
@@ -589,7 +576,7 @@ def neutralizing_curves(
 
 
 __all__ = [
-    "CURVE_POINTS", "GreyScale", "grey_scale", "neutral_weights", "neutral_weights_codes",
+    "CURVE_POINTS", "GreyScale", "grey_scale",
     "nikon_gate_exposure", "nikon_neutral_mask",
     "neutralizing_curves", "picture_density", "picture_rows", "readable_densities",
     "readable_rows",

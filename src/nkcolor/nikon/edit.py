@@ -13,7 +13,7 @@ import os
 import threading
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile
@@ -209,6 +209,13 @@ class EditSettings:
     # The builder's red and blue balance shifts when the user turns Nikon's
     # colour balance off (user request, 2026-11-02). None runs Nikon's own.
     inversion_balance: Optional[Tuple[float, float]] = None
+    # Not Nikon's (user direction, 2026-12-16): optical dust detection plus
+    # PatchMatch healing, paintable. ``optical_dust_detect`` runs full-image
+    # detection explicitly (off by default); ``dust_strokes`` holds the brush
+    # strokes. It stays last: dataclass fields without defaults precede it.
+    optical_dust_detect: bool = False
+    optical_dust_model: str = "ml"
+    dust_strokes: Tuple[Mapping[str, object], ...] = ()
     # Not Nikon's: the LS-5000 black rules on an LS-8000 frame, one of
     # ``ls5000_black.MODES`` (user request, 2026-11-10). "off" runs Nikon's own.
     ls5000_black: str = ls5000_black.OFF
@@ -216,6 +223,14 @@ class EditSettings:
     # base, scan and meter alike (user direction, 2026-11-12;
     # ``precalibration.shadow_rolloff``). Off runs the pre-calibration as before.
     shadow_rolloff: bool = False
+
+    @property
+    def has_dust_removal(self) -> bool:
+        return (
+            self.infrared_dust != "off"
+            or self.optical_dust_detect
+            or bool(self.dust_strokes)
+        )
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EditSettings":
@@ -263,9 +278,18 @@ class EditSettings:
                     "the analysis rectangle must contain finite left, top, right, and bottom values inside the image"
                 )
             analysis_rect = (left, top, right, bottom)
+        from nkcolor.nikon import optical_heal
+
         infrared_dust = str(data.get("infrared_dust", "off")).strip().lower()
+        optical_dust_detect = bool(data.get("optical_dust_detect", False))
+        optical_dust_model = optical_heal.normalize_optical_dust_model(
+            data.get("optical_dust_model", optical_heal.DEFAULT_OPTICAL_DUST_MODEL)
+        )
+        if infrared_dust == "optical":
+            infrared_dust = "off"
         if infrared_dust not in ("off", "normal", "fine"):
             raise ValueError("infrared dust removal must be off, normal, or fine")
+        dust_strokes = _dust_strokes(data.get("dust_strokes"))
         # "light" in older saved edits selected the removed virtual 85; it is
         # ignored (2026-11-05: the roll's film settings and each frame's light
         # replace it).
@@ -279,10 +303,52 @@ class EditSettings:
             highlight_recovery=bool(data.get("highlight_recovery", False)),
             enhancement=EnhancementSettings.from_mapping(data.get("enhancement")),
             infrared_dust=infrared_dust,
+            optical_dust_detect=optical_dust_detect,
+            optical_dust_model=optical_dust_model,
+            dust_strokes=dust_strokes,
             inversion_balance=inversion_balance,
             ls5000_black=ls5000_black.mode_from_mapping(data.get("ls5000_black")),
             shadow_rolloff=bool(data.get("shadow_rolloff", False)),
         )
+
+
+def _dust_strokes(value: object) -> Tuple[Mapping[str, object], ...]:
+    """Read paint strokes as validated mappings.
+
+    A stroke is ``{"points": [[x, y], ...], "size": s, "erase": e}``
+    with points normalized 0..1 in uncropped scan coordinates and ``s``
+    the brush diameter as a fraction of the long edge. Bad strokes fail
+    the edit instead of silently changing the mask.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError("dust strokes must be a list")
+    strokes: List[Mapping[str, object]] = []
+    for stroke in value:
+        if not isinstance(stroke, Mapping):
+            raise ValueError("each dust stroke must be an object")
+        raw_points = stroke.get("points")
+        if not isinstance(raw_points, Sequence) or isinstance(raw_points, (str, bytes)):
+            raise ValueError("each dust stroke needs a points list")
+        points = []
+        for point in raw_points:
+            pair = np.asarray(point, dtype=np.float64).reshape(2)
+            if not np.isfinite(pair).all() or pair.min() < 0.0 or pair.max() > 1.0:
+                raise ValueError("dust stroke points must be finite 0..1 pairs")
+            points.append((float(pair[0]), float(pair[1])))
+        if len(points) < 1:
+            raise ValueError("each dust stroke needs at least one point")
+        size = float(stroke.get("size", 0.02))
+        if not np.isfinite(size) or size <= 0.0 or size > 1.0:
+            raise ValueError("dust stroke size must be a finite 0..1 fraction")
+        item = {"points": points, "size": size, "erase": bool(stroke.get("erase", False))}
+        if stroke.get("raw"):
+            item["raw"] = True
+        if stroke.get("polarity") == "dark":
+            item["polarity"] = "dark"
+        strokes.append(item)
+    return tuple(strokes)
 
 
 #: The largest manual balance value, in the builder's density units. Nikon's
@@ -387,6 +453,7 @@ class NikonEditSession:
         ``headroom_source`` is a saved ``headroom_grid`` of this scan, or None.
         """
         self.roll_conversion = roll_conversion
+        self._roll_dmax: Optional[np.ndarray] = None
         self.bundle = bundle or CaptureBundle.load(
             capture, verify=verify, cache_root=cache_root
         )
@@ -398,6 +465,10 @@ class NikonEditSession:
         self._headroom_grid = None if headroom_source is None else headroom_source
         self.infrared_sources: Dict[str, np.ndarray] = {}
         self._cleaned_sources: Dict[Tuple[str, str], Tuple[np.ndarray, int]] = {}
+        self._optical_masks: Dict[Tuple[str, int, Tuple[int, int]], np.ndarray] = {}
+        self._optical_cleaned: Dict[Tuple[str, int, str, Tuple[int, int]], np.ndarray] = {}
+        self._optical_cond = threading.Condition()
+        self._optical_inflight: set = set()
         self._dust_cleaner = dust_cleaner or _clean_rgb_ir
         self._source_transform = source_transform
         # Runs on the stored scan RGB before anything else, such as banding
@@ -664,32 +735,457 @@ class NikonEditSession:
         return self.infrared_sources[quality]
 
     def source_for(self, settings: EditSettings, quality: str) -> np.ndarray:
-        """Return raw RGB or an infrared-cleaned source for one render size."""
+        """Return raw RGB or a dust-cleaned source for one render size."""
         source = self.full_source if quality == "full" else self.sources[quality]
-        if settings.infrared_dust == "off":
-            return source
-        if not self.infrared_available:
-            raise ValueError("this packed TIFF has no infrared channel")
-        key = (quality, settings.infrared_dust)
-        if quality != "full":
+        if settings.infrared_dust != "off":
+            if not self.infrared_available:
+                raise ValueError("this packed TIFF has no infrared channel")
+            key = (quality, settings.infrared_dust)
+            cleaned = None
+            if quality != "full":
+                with self._lock():
+                    cached = self._cleaned_sources.get(key)
+                if cached is not None:
+                    cleaned = cached[0]
+            if cleaned is None:
+                infrared = self.full_infrared if quality == "full" else self._preview_infrared(quality)
+                scale = max(source.shape[:2]) / max(1, max(self.full_source_shape[:2]))
+                dpi = max(1, int(round(self.scan_dpi * scale)))
+                result = self._dust_cleaner(
+                    source,
+                    infrared,
+                    self.scanner_model,
+                    dpi,
+                    settings.infrared_dust,
+                )
+                if quality != "full":
+                    with self._lock():
+                        self._cleaned_sources[key] = result
+                cleaned = result[0]
+            source = cleaned
+        if settings.optical_dust_detect or settings.dust_strokes:
+            return self._optical_source(source, settings, quality)
+        return source
+
+    def _optical_single_flight(self, cache: dict, key: object, compute):
+        """Run ``compute()`` once per key even when multiple worker threads request it."""
+        cond = getattr(self, "_optical_cond", None)
+        inflight = getattr(self, "_optical_inflight", None)
+        if cond is None or inflight is None:
             with self._lock():
-                cached = self._cleaned_sources.get(key)
+                cached = cache.get(key)
             if cached is not None:
-                return cached[0]
-        infrared = self.full_infrared if quality == "full" else self._preview_infrared(quality)
-        scale = max(source.shape[:2]) / max(1, max(self.full_source_shape[:2]))
-        dpi = max(1, int(round(self.scan_dpi * scale)))
-        cleaned = self._dust_cleaner(
-            source,
-            infrared,
-            self.scanner_model,
-            dpi,
-            settings.infrared_dust,
-        )
-        if quality != "full":
+                return cached
+            value = compute()
             with self._lock():
-                self._cleaned_sources[key] = cleaned
-        return cleaned[0]
+                cache[key] = value
+            return value
+        with cond:
+            while True:
+                with self._lock():
+                    cached = cache.get(key)
+                if cached is not None:
+                    return cached
+                if key not in inflight:
+                    inflight.add(key)
+                    break
+                cond.wait()
+        try:
+            value = compute()
+        finally:
+            with cond:
+                inflight.discard(key)
+                cond.notify_all()
+        with self._lock():
+            cache[key] = value
+        return value
+
+    def _has_readable_full_source(self) -> bool:
+        """Whether full-resolution raw pixels exist in memory or on disk."""
+        if self._full_source is not None:
+            return True
+        path = getattr(self, "_full_source_path", None)
+        return bool(path) and os.path.exists(path)
+
+    def _read_full_exposure_tile(self, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+        """Return exposure-scaled uint16 RGB pixels for full-frame region ``[y0:y1, x0:x1]``."""
+        with self._lock():
+            if self._full_source is not None:
+                return np.ascontiguousarray(self._full_source[y0:y1, x0:x1, :3])
+            if (
+                self._raw_transform is None
+                and self._source_transform is None
+                and self._has_readable_full_source()
+            ):
+                from .tile_reader import read_tiff_tile
+
+                with _DISK_READS:
+                    raw_tile, _, _ = read_tiff_tile(self._full_source_path, y0, y1, x0, x1)
+                    return np.ascontiguousarray(to_nikon_exposures(raw_tile, self.bundle.manifest)[..., :3])
+        return np.ascontiguousarray(self.full_source[y0:y1, x0:x1, :3])
+
+    def set_roll_dmax(self, dmax: Optional[np.ndarray]) -> None:
+        """Set the roll's exposure-normalized Dmax density for optical dust detection."""
+        with self._lock():
+            self._roll_dmax = None if dmax is None else np.asarray(dmax, dtype=np.float64).reshape(3)
+
+    def optical_dmax_ceiling(self) -> Optional[float]:
+        """Return this frame's mean optical density Dmax ceiling, or None if unavailable."""
+        conv = getattr(self, "roll_conversion", None)
+        dmax_norm = getattr(conv, "dmax", None) if conv is not None else None
+        if dmax_norm is None:
+            dmax_norm = getattr(self, "_roll_dmax", None)
+        if dmax_norm is None:
+            return None
+        try:
+            scan_exp = self.bundle.manifest["scan"]["exposures"]
+            exposures = [float(scan_exp[name]) for name in ("red", "green", "blue")]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        return roll_negative.frame_dmax_density(dmax_norm, exposures)
+
+    def _dmax_cache_key(self) -> Optional[float]:
+        ceiling = self.optical_dmax_ceiling()
+        return round(ceiling, 4) if ceiling is not None else None
+
+    def has_cached_full_optical_mask(self, model: str = "ml") -> bool:
+        """Whether the whole-frame auto-detect optical dust mask is already cached."""
+        from nkcolor.nikon import optical_heal
+
+        selected_model = optical_heal.normalize_optical_dust_model(model)
+        dmax_key = self._dmax_cache_key()
+        if self._full_source is not None:
+            full_shape = tuple(self._full_source.shape[:2])
+            key = ("auto_detect", "full", selected_model, full_shape, dmax_key)
+        elif self.full_source_shape is not None:
+            full_shape = tuple(int(v) for v in self.full_source_shape[:2])
+            key = ("auto_detect", "full", selected_model, full_shape, dmax_key)
+        else:
+            key = ("auto_detect", "editor", selected_model, self.sources["editor"].shape[:2], dmax_key)
+        with self._lock():
+            return key in self._optical_masks
+
+    def full_optical_mask(self, model: str = "ml") -> np.ndarray:
+        """Whole-frame optical auto-detect dust mask at full scan resolution."""
+        from nkcolor.nikon import optical_heal
+
+        selected_model = optical_heal.normalize_optical_dust_model(model)
+        dmax_ceiling = self.optical_dmax_ceiling()
+        dmax_key = round(dmax_ceiling, 4) if dmax_ceiling is not None else None
+        if self._full_source is not None:
+            full_shape = tuple(self._full_source.shape[:2])
+        elif self.full_source_shape is not None:
+            full_shape = tuple(int(v) for v in self.full_source_shape[:2])
+        else:
+            return self.optical_mask(self.sources["editor"], "editor", model=selected_model)
+
+        key = ("auto_detect", "full", selected_model, full_shape, dmax_key)
+
+        def _compute() -> np.ndarray:
+            if self._full_source is not None:
+                source = self._full_source
+            elif self._has_readable_full_source():
+                source = self._read_full_source()
+            else:
+                return self.optical_mask(
+                    self.sources["editor"], "editor", model=selected_model
+                )
+            return optical_heal.detect_mask(
+                np.ascontiguousarray(source[..., :3]),
+                model=selected_model,
+                dmax_ceiling=dmax_ceiling,
+            )
+
+        return self._optical_single_flight(self._optical_masks, key, _compute)
+
+    def full_optical_polarity_masks(
+        self, settings: EditSettings
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Whole-frame ``(light_mask, dark_mask)`` at full scan resolution.
+
+        Matches Frame Dusting Mode by running edge-snapping refinement on
+        exposure-scaled full-resolution pixels (reading only merged stroke ROIs
+        from disk when ``full_source`` is not held in memory).
+        """
+        import hashlib
+
+        from nkcolor.nikon import optical_heal
+
+        if self._full_source is not None:
+            full_shape = tuple(self._full_source.shape[:2])
+        elif self._has_readable_full_source() and self.full_source_shape is not None:
+            full_shape = tuple(int(v) for v in self.full_source_shape[:2])
+        else:
+            return self.optical_polarity_masks(self.sources["editor"], settings, "editor")
+
+        strokes = settings.dust_strokes
+        strokes_hash = hashlib.sha1(repr(strokes).encode()).hexdigest()
+        dmax_key = self._dmax_cache_key() if settings.optical_dust_detect else None
+        cache_key = (
+            "polarity",
+            "full",
+            settings.optical_dust_detect,
+            settings.optical_dust_model,
+            dmax_key,
+            strokes_hash,
+            full_shape,
+        )
+
+        def _compute() -> Tuple[np.ndarray, np.ndarray]:
+            detected = (
+                self.full_optical_mask(model=settings.optical_dust_model)
+                if settings.optical_dust_detect
+                else np.zeros(full_shape, dtype=bool)
+            )
+            if self._full_source is not None:
+                return optical_heal.combine_polarity_masks(
+                    self._full_source, detected, strokes
+                )
+            if (
+                self._raw_transform is None
+                and self._source_transform is None
+                and self._has_readable_full_source()
+            ):
+                from .tile_reader import TiffTileReader
+
+                with _DISK_READS, TiffTileReader(self._full_source_path) as reader:
+                    def _read_batch(y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+                        raw_tile, _, _ = reader.read(y0, y1, x0, x1)
+                        return np.ascontiguousarray(
+                            to_nikon_exposures(raw_tile, self.bundle.manifest)[..., :3]
+                        )
+
+                    return optical_heal.combine_polarity_masks_tiled(
+                        full_shape, _read_batch, detected, strokes
+                    )
+            return optical_heal.combine_polarity_masks_tiled(
+                full_shape, self._read_full_exposure_tile, detected, strokes
+            )
+
+        result = self._optical_single_flight(self._optical_masks, cache_key, _compute)
+        with self._lock():
+            for stale_key in [
+                k for k in self._optical_masks
+                if k != cache_key and k[0] == "polarity" and k[1] == "full"
+            ]:
+                self._optical_masks.pop(stale_key, None)
+        return result
+
+    def optical_mask(
+        self, source: np.ndarray, quality: str, model: str = "ml"
+    ) -> np.ndarray:
+        """The detected dust mask of ``source`` (no strokes), cached in memory.
+
+        Keyed by ``(quality, model, shape)`` rather than array identity so
+        toggling ``Auto-detect dust (optical)`` off and back on never recomputes
+        the mask.
+        """
+        from nkcolor.nikon import optical_heal
+
+        selected_model = optical_heal.normalize_optical_dust_model(model)
+        dmax_ceiling = self.optical_dmax_ceiling()
+        dmax_key = round(dmax_ceiling, 4) if dmax_ceiling is not None else None
+        key = ("auto_detect", quality, selected_model, source.shape[:2], dmax_key)
+        return self._optical_single_flight(
+            self._optical_masks,
+            key,
+            lambda: optical_heal.detect_mask(
+                np.ascontiguousarray(source[..., :3]),
+                model=selected_model,
+                dmax_ceiling=dmax_ceiling,
+            ),
+        )
+
+    def optical_polarity_masks(
+        self, source: np.ndarray, settings: EditSettings, quality: str
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Cached ``(light_mask, dark_mask)`` matching full-resolution optical masking."""
+        import hashlib
+
+        from nkcolor.nikon import optical_heal
+
+        strokes = settings.dust_strokes
+        strokes_hash = hashlib.sha1(repr(strokes).encode()).hexdigest()
+        shape = source.shape[:2]
+        dmax_key = self._dmax_cache_key() if settings.optical_dust_detect else None
+        cache_key = (
+            "polarity",
+            quality,
+            settings.infrared_dust,
+            settings.optical_dust_detect,
+            settings.optical_dust_model,
+            dmax_key,
+            strokes_hash,
+            shape,
+        )
+        with self._lock():
+            cached = self._optical_masks.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if settings.infrared_dust == "off" and self._has_readable_full_source():
+            full_light, full_dark = self.full_optical_polarity_masks(settings)
+            if full_light.shape[:2] == shape:
+                light_mask, dark_mask = full_light, full_dark
+            else:
+                light_mask = optical_heal.downsample_mask(full_light, shape)
+                dark_mask = optical_heal.downsample_mask(full_dark, shape)
+        else:
+            detected = (
+                self.optical_mask(source, quality, model=settings.optical_dust_model)
+                if settings.optical_dust_detect
+                else np.zeros(shape, dtype=bool)
+            )
+            light_mask, dark_mask = optical_heal.combine_polarity_masks(source, detected, strokes)
+
+        result = (light_mask, dark_mask)
+        with self._lock():
+            if quality == "full":
+                for stale_key in [
+                    k for k in self._optical_masks if k[0] == "polarity" and k[1] == "full"
+                ]:
+                    self._optical_masks.pop(stale_key, None)
+            self._optical_masks[cache_key] = result
+        return result
+
+    def _heal_preview_from_full(
+        self,
+        preview: np.ndarray,
+        full_mask: np.ndarray,
+        native: object,
+    ) -> np.ndarray:
+        """Heal ``full_mask`` at full resolution in merged ROIs and project into ``preview``."""
+        from nkcolor.nikon import optical_heal
+
+        full_shape = tuple(int(v) for v in full_mask.shape[:2])
+        if self._full_source is not None:
+            return optical_heal.heal_preview_tiled(
+                preview,
+                full_shape,
+                lambda y0, y1, x0, x1: np.ascontiguousarray(
+                    self._full_source[y0:y1, x0:x1, :3]
+                ),
+                full_mask,
+                native=native,
+            )
+        if (
+            self._raw_transform is None
+            and self._source_transform is None
+            and self._has_readable_full_source()
+        ):
+            from .tile_reader import TiffTileReader
+
+            with _DISK_READS, TiffTileReader(self._full_source_path) as reader:
+                def _read_batch(y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+                    raw_tile, _, _ = reader.read(y0, y1, x0, x1)
+                    return np.ascontiguousarray(
+                        to_nikon_exposures(raw_tile, self.bundle.manifest)[..., :3]
+                    )
+
+                return optical_heal.heal_preview_tiled(
+                    preview, full_shape, _read_batch, full_mask, native=native
+                )
+        return optical_heal.heal_preview_tiled(
+            preview, full_shape, self._read_full_exposure_tile, full_mask, native=native
+        )
+
+    def _optical_source(
+        self, source: np.ndarray, settings: EditSettings, quality: str
+    ) -> np.ndarray:
+        """The optical-healed source: optional auto-detected dust plus painted strokes."""
+        import hashlib
+
+        from nkcolor.nikon import optical_heal
+
+        strokes = settings.dust_strokes
+        strokes_hash = hashlib.sha1(repr(strokes).encode()).hexdigest()
+        shape = source.shape[:2]
+        dmax_key = self._dmax_cache_key() if settings.optical_dust_detect else None
+        key = (
+            "healed",
+            quality,
+            settings.infrared_dust,
+            settings.optical_dust_detect,
+            settings.optical_dust_model,
+            dmax_key,
+            strokes_hash,
+            shape,
+        )
+        last_key = (
+            "last_healed",
+            quality,
+            settings.infrared_dust,
+            settings.optical_dust_detect,
+            settings.optical_dust_model,
+            dmax_key,
+            shape,
+        )
+        with self._lock():
+            cached = self._optical_cleaned.get(key)
+            prev_healed_state = self._optical_cleaned.get(last_key)
+        if cached is not None:
+            return cached
+
+        use_full_tiled = (
+            quality != "full"
+            and settings.infrared_dust == "off"
+            and self._has_readable_full_source()
+        )
+        if use_full_tiled:
+            full_light, full_dark = self.full_optical_polarity_masks(settings)
+            mask = full_light | full_dark
+            if mask.shape[:2] == shape:
+                use_full_tiled = False
+        else:
+            light_mask, dark_mask = self.optical_polarity_masks(source, settings, quality)
+            mask = light_mask | dark_mask
+
+        if not mask.any():
+            healed = np.ascontiguousarray(source)
+        elif (
+            prev_healed_state is not None
+            and prev_healed_state[1] is not None
+            and prev_healed_state[1].shape == mask.shape
+            and len(strokes) == len(prev_healed_state[0]) + 1
+            and strokes[:-1] == prev_healed_state[0]
+            and not strokes[-1].get("erase")
+            and not (prev_healed_state[1] & ~mask).any()
+        ):
+            # Incremental single-stroke heal: only PatchMatch the newly added pixels!
+            _, prev_mask, prev_healed = prev_healed_state
+            diff = mask & ~prev_mask
+            if not diff.any():
+                healed = prev_healed
+            else:
+                native = get_native_core(optical_heal.STEP)
+                if use_full_tiled:
+                    boxes = optical_heal._merged_heal_boxes(diff, native=native)
+                    touches_prev = any(
+                        bool(prev_mask[y0:y1, x0:x1].any()) for y0, y1, x0, x1 in boxes
+                    )
+                    if touches_prev:
+                        healed = self._heal_preview_from_full(source, mask, native)
+                    else:
+                        healed = self._heal_preview_from_full(prev_healed, diff, native)
+                else:
+                    healed = optical_heal.heal(np.ascontiguousarray(prev_healed), diff, native)
+        else:
+            native = get_native_core(optical_heal.STEP)
+            if use_full_tiled:
+                healed = self._heal_preview_from_full(source, mask, native)
+            else:
+                healed = optical_heal.heal(np.ascontiguousarray(source), mask, native)
+        with self._lock():
+            if quality == "full":
+                for stale_key in [
+                    k for k in self._optical_cleaned if k[0] == "healed" and k[1] == "full"
+                ]:
+                    self._optical_cleaned.pop(stale_key, None)
+                self._optical_cleaned[key] = healed
+            else:
+                self._optical_cleaned[key] = healed
+                self._optical_cleaned[last_key] = (strokes, mask, healed)
+        return healed
 
     @staticmethod
     def _is_identity(settings: EditSettings) -> bool:
@@ -722,6 +1218,15 @@ class NikonEditSession:
             return roll_base - np.log10(exposures), "roll"
         reading = roll_negative.find_film_base_codes(self.sources["editor"])
         frame_base = -np.log10(np.clip(reading.value, 1.0 / FS16, 1.0))
+        if not reading.ok and self.frame_context.meter_pixels is not None:
+            meter_reading = roll_negative.find_film_base_codes(self.frame_context.meter_pixels)
+            if meter_reading.ok or int(meter_reading.counts().sum()) > int(reading.counts().sum()):
+                meter_exposures = np.maximum(
+                    np.asarray(self.frame_context.meter_exposures, dtype=np.float64), 1.0
+                )
+                meter_base = -np.log10(np.clip(meter_reading.value, 1.0 / FS16, 1.0))
+                frame_base = meter_base - np.log10(exposures / meter_exposures)
+                reading = meter_reading
         if roll_base is None:
             status = "frame" if reading.ok else f"frame ({reading.reason})"
             return frame_base, status
@@ -796,7 +1301,7 @@ class NikonEditSession:
             meter_tables = process_correction.tables(
                 process, assets.master, assets.templates, meter_base, builder_base
             )
-            if process.film_base:
+            if process.anchor_black:
                 # Every frame shares the roll film base, on Nikon's grey line, as its black
                 roll_black = process_correction.black_point(
                     process, assets.master, assets.templates, builder_base
@@ -806,15 +1311,11 @@ class NikonEditSession:
         )
         linear = meter.astype(np.float32) / FS16
         reference = density_reference(linear, context.analysis_rect)
-        if base_status.startswith("roll"):
-            # The density axis starts at the roll's film base, after every
-            # conversion above, so each frame sits at its own exposure on one
-            # roll axis. The frame's thinnest pixel cancelled most of that
-            # (user report, 2026-10-30: a frame 1.87 EV over showed the same
-            # black and white points as the 0 EV frame).
-            # The black point is computed, so it never clips: start there when
-            # it exists (frame 039 of the Berlin 500T roll clipped green film
-            # base in the scan and the meter alike, 2026-11-08)
+        if base_status.startswith("roll") or base_status == "frame":
+            # Anchor the density axis to the measured film base (roll base, or
+            # this frame's unclipped base) instead of scene pixels, after every
+            # conversion above. When roll_black is enabled, start at the
+            # computed black point so it never clips.
             move = (
                 _film_base_move(source_base, source_tables, meter_base, meter_tables)
                 if roll_black is None
@@ -1140,7 +1641,7 @@ class NikonEditSession:
         disk lock and page-faulted through the 360 MB scans, 30-40 s each
         (trace of the Gold 200 Lakehouse roll).
         """
-        if settings.infrared_dust != "off" or self._source_transform is not None:
+        if settings.has_dust_removal or self._source_transform is not None:
             source = self.source_for(settings, "full")
             return source[_headroom_window(source.shape, bounds)]
         grid = self.headroom_grid()
@@ -1490,7 +1991,7 @@ class NikonEditSession:
         if (
             self.cms_on(settings)
             or settings.highlight_recovery
-            or settings.infrared_dust != "off"
+            or settings.has_dust_removal
             or settings.enhancement.active_names()
         ):
             raise ValueError("these settings do not render pixel by pixel")

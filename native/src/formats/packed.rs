@@ -827,9 +827,9 @@ pub fn write_packed(
     let mut digest = pixel_digest_start("uint16", &shape);
     let mut file = create(path)?;
     if let Some(layout) = &layout {
-        // Pre-allocate one contiguous extent before streaming hundreds of MB,
-        // avoiding NTFS extent fragmentation and metadata flushes on Windows.
-        let _ = file.set_len(layout.data_offset + nbytes);
+        // Do not call set_len(data_offset + nbytes): on Windows exFAT/SMB/USB
+        // volumes SetEndOfFile synchronously zero-fills the entire 144-689 MB
+        // file before stream_rows writes it a second time.
         file.seek(SeekFrom::Start(layout.data_offset))
             .map_err(|error| Error::io(&error, path))?;
     }

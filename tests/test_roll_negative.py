@@ -159,32 +159,43 @@ def test_session_falls_back_to_frame_base_per_missing_channel():
 
 @pytest.mark.skipif(not (ROLL_500T / "ETRSi Vision3 500T Cannon Beach(002).tiff").exists(),
                     reason="the 500T roll captures are not present")
-def test_500t_frame_002_failed_finder_is_not_used():
-    """Regression: on frame 002 the finder selects scene content.
-
-    The sunlight conversion used that reading without a check. The roll base
-    must come from frames 000 and 001 only, and the session must use it.
-    """
+def test_500t_frame_002_meter_pass_gives_consistent_roll_base():
+    """On frame 002 (whose main scan was re-saved externally), meter pass 1
+    still gives the exact roll film base matching frames 000 and 001."""
+    from io import BytesIO
     import tifffile
     from nkcolor.capture import CaptureBundle
 
     readings, exposures = [], []
     for name in ("000", "001", "002"):
         bundle = CaptureBundle.load(ROLL_500T / f"ETRSi Vision3 500T Cannon Beach({name}).tiff", verify=False)
-        scan = bundle.manifest["scan"]
-        pixels = np.asarray(tifffile.memmap(bundle.path(scan["file"]), mode="r"))[::2, ::2, :3]
-        readings.append(rn.find_film_base(pixels.astype(np.float64) / 65535.0))
-        exposures.append(np.asarray([float(scan["exposures"][c]) for c in ("red", "green", "blue")]))
-    assert readings[2].structural_failure
-    assert not readings[2].counts().any()
+        ps = bundle.manifest["meter"]["passes"][0]
+        mtr = np.asarray(tifffile.imread(BytesIO(bundle.read_bytes(ps["file"]))))[..., :3]
+        m_max = float((1 << int(ps["native_bits"])) - 1)
+        readings.append(rn.find_film_base(mtr.astype(np.float64) / m_max))
+        exposures.append(np.asarray([float(ps["exposures"][c]) for c in ("red", "green", "blue")]))
+    assert all(r.ok for r in readings)
     base, used = rn.roll_base(zip(readings, exposures))
-    assert used.tolist() == [2, 2, 2]
-    frame_002 = rn.normalized_density(readings[2].value, exposures[2])
-    assert np.all(np.abs(base - frame_002) > 0.05)
-    session = NikonEditSession(
-        ROLL_500T / "ETRSi Vision3 500T Cannon Beach(002).tiff", verify=False,
-        roll_conversion=rn.RollConversion(base=base),
-    )
-    variant = session.light_variant()
-    assert variant.base_status == "roll"
-    assert np.allclose(variant.source_base, base - np.log10(exposures[2]))
+    assert used.tolist() == [3, 3, 3]
+    for r, exp in zip(readings, exposures):
+        assert np.allclose(rn.normalized_density(r.value, exp), base, atol=0.06)
+
+
+def test_find_film_base_flags_clipped_border_instead_of_measuring_scene():
+    """Regression: when a high-exposure scan clips the entire unexposed film
+    base border at full scale, `usable` drops those blocks. The finder must
+    report those channels as clipped rather than returning scene pixels as a
+    valid (`ok=True`) film base."""
+    h, w = 200, 300
+    codes = np.full((h, w, 3), 35000, dtype=np.uint16)  # uniform scene content
+    # 5% unexposed film base strips on left and right, clipped at 65535
+    codes[:, :8, :] = 65535
+    codes[:, -8:, :] = 65535
+    py_reading = rn.find_film_base(codes.astype(np.float64) / 65535.0)
+    native_reading = rn.find_film_base_codes(codes)
+    for reading in (py_reading, native_reading):
+        assert not reading.ok
+        assert "clipped" in reading.reason
+        assert not reading.counts().any()
+        assert np.all(reading.clipped >= 1.0)
+

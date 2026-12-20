@@ -11,11 +11,11 @@
 mod cache;
 mod capture;
 pub mod error;
-mod fileio;
+pub(crate) mod fileio;
 mod packed;
 mod paths;
 pub mod pyjson;
-mod tiff;
+pub(crate) mod tiff;
 mod zipfmt;
 
 use std::ffi::c_void;
