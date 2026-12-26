@@ -105,3 +105,8 @@ def test_an_end_point_moved_inward_stays_the_end_point():
     # point rises
     rising = to_unit([[low, low], [low + 0.8 * span, low + 0.7 * span]], low, high)
     assert len(rising) == 3 and rising[-1][0] == 1.0 and rising[-1][1] > 0.7
+    # float32 bounds rounding on an inward white point still drops the duplicate
+    f32_low, f32_high = np.float32(-0.0383309275), np.float32(2.2362771034)
+    inward = to_density([[0.0, 0.0], [0.8, 1.0]], -0.0383309275, 2.2362771034)
+    back_f32 = to_unit(inward, float(f32_low), float(f32_high))
+    assert len(back_f32) == 2 and back_f32[-1][0] == pytest.approx(0.8, abs=1e-6)

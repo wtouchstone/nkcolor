@@ -102,9 +102,9 @@ def to_unit(points: Iterable[Sequence[float]], low: float, high: float) -> Curve
     # along the top got a second white point at 1 after the release (user
     # report, 2026-11-25), and a black point dragged right along the bottom
     # a second black point at 0.
-    if len(curve) > 2 and x[-1] < 1.0 - EDGE and curve[-1][1] == curve[-2][1]:
+    if len(curve) > 2 and x[-1] < 1.0 - EDGE and abs(curve[-1][1] - curve[-2][1]) <= EDGE:
         curve.pop()
-    if len(curve) > 2 and x[0] > EDGE and curve[0][1] == curve[1][1]:
+    if len(curve) > 2 and x[0] > EDGE and abs(curve[0][1] - curve[1][1]) <= EDGE:
         curve.pop(0)
     return tuple(curve)
 
