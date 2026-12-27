@@ -155,8 +155,8 @@ def test_disabled_enhancement_keeps_existing_render_paths_identical():
     explicit = EditSettings.from_mapping(
         {"cms": True, "enhancement": EnhancementSettings().to_mapping()}
     )
-    preview_plain, _ = session.render(plain, "display")
-    preview_explicit, _ = session.render(explicit, "display")
+    preview_plain, _ = session.render(plain, "thumbnail")
+    preview_explicit, _ = session.render(explicit, "thumbnail")
     np.testing.assert_array_equal(preview_explicit, preview_plain)
     full_plain, _ = session.render_full_base(plain, tile_rows=256)
     session.release_full_source()

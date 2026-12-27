@@ -282,7 +282,7 @@ def test_a_roll_black_denser_than_the_frame_does_not_clip_its_shadows(balance):
     session = NikonEditSession(NORTH_CASCADES_001,
                                roll_conversion=rn.RollConversion(base=NORTH_CASCADES_BASE, process=correction))
     assert session.light_variant().context.roll_black is not None
-    source = session.sources["display"]
+    source = session.sources["thumbnail"]
     h, w = source.shape[:2]
     picture = np.ascontiguousarray(source[h // 10: h - h // 10, w // 10: w - w // 10])
     for ls in ({"enabled": False, "clip": False, "channel_mix": False},

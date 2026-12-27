@@ -367,7 +367,7 @@ def test_roll_rows_on_real_frames(native, entry):
 
     frame = _frame(entry)
     session = NikonEditSession(frame, verify=False)
-    rows = roll_negative.picture(np.asarray(session.sources["display"])[..., :3]).reshape(-1, 3)[::4]
+    rows = roll_negative.picture(np.asarray(session.sources["thumbnail"])[..., :3]).reshape(-1, 3)[::4]
     rows = rows.astype(np.uint16)
     context = session.frame_context
     reference_density = np.asarray(

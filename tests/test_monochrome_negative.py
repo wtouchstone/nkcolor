@@ -100,7 +100,7 @@ def test_ls8000_black_and_white_uses_ls8000_curve_and_renders_monochrome(tmp_pat
 
     session = NikonEditSession(bundle.root)
     assert session.monochrome
-    rendered, metadata = session.render(EditSettings.from_mapping({"cms": True}), quality="display")
+    rendered, metadata = session.render(EditSettings.from_mapping({"cms": True}), quality="thumbnail")
     assert metadata["cms"] is False
     assert np.array_equal(rendered[..., 0], rendered[..., 1])
     assert np.array_equal(rendered[..., 1], rendered[..., 2])
@@ -158,7 +158,7 @@ def test_pre_calibration_does_not_convert_a_black_and_white_negative(tmp_path):
     bundle = _bw_capture(tmp_path)
     session = NikonEditSession(bundle.root, roll_conversion=rn.RollConversion(base=np.array([0.3, 0.3, 0.3])))
     assert session.light_variant() is None
-    image, _ = session.render(EditSettings.from_mapping({"cms": False}), quality="display")
+    image, _ = session.render(EditSettings.from_mapping({"cms": False}), quality="thumbnail")
     assert image.ndim == 3 and image.shape[2] == 3
 
 
@@ -172,8 +172,8 @@ def test_a_black_and_white_negative_renders_when_cms_is_asked_for(tmp_path):
     for CMS renders as CMS off, as a file without Nikon data does."""
     session = NikonEditSession(_bw_capture(tmp_path).root)
     assert not session.cms_supported
-    on, on_metadata = session.render(_grey_step_settings(True), quality="display")
-    off, off_metadata = session.render(_grey_step_settings(False), quality="display")
+    on, on_metadata = session.render(_grey_step_settings(True), quality="thumbnail")
+    off, off_metadata = session.render(_grey_step_settings(False), quality="thumbnail")
     assert np.array_equal(on, off)
     assert on_metadata["cms"] is False and off_metadata["cms"] is False
     full, full_metadata = session.render_full_base(_grey_step_settings(True))
@@ -189,10 +189,10 @@ def test_a_black_and_white_negative_ends_in_nikon_scans_grayscale_mix(tmp_path):
     session = NikonEditSession(_bw_capture(tmp_path).root)
     assert session.monochrome
     settings = _grey_step_settings(True)
-    inverted, _ = session.render_preview_inversion(settings, quality="display")
+    inverted, _ = session.render_preview_inversion(settings, quality="thumbnail")
     # Nikon's frame setup balances the three B&W channels apart from each other
     assert not np.array_equal(inverted[..., 0], inverted[..., 2])
-    shown, _ = session.render_post_cms(settings, quality="display")
+    shown, _ = session.render_post_cms(settings, quality="thumbnail")
     wide = inverted.astype(np.uint32)
     expected = ((2 * wide[..., 0] + 5 * wide[..., 1] + wide[..., 2]) >> 3).astype(np.uint16)
     for channel in range(3):
@@ -214,7 +214,7 @@ def test_a_colour_negative_does_not_get_the_grayscale_mix(tmp_path):
     session = NikonEditSession(bundle.root)
     assert not session.monochrome
     settings = _grey_step_settings(False)
-    inverted, _ = session.render_preview_inversion(settings, quality="display")
+    inverted, _ = session.render_preview_inversion(settings, quality="thumbnail")
     assert np.array_equal(session.apply_cms_stage(inverted, settings), inverted)
 
 

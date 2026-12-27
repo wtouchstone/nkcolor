@@ -351,7 +351,7 @@ def test_ls8000_capture_prefers_verified_builder_evidence_over_bad_meter(tmp_pat
     expected_tables = np.frombuffer(captured.tables, dtype="<u2").reshape(3, 16384)
     assert parameters.final_exposures == selected
     assert np.array_equal(tables, expected_tables)
-    session = NikonEditSession(bundle.root, draft_size=32, display_size=32, editor_size=32)
+    session = NikonEditSession(bundle.root, thumbnail_size=32, editor_size=32)
     edit_parameters, _preoutput, edit_tables = session._build(
         EditSettings.from_mapping({"cms": False})
     )
@@ -524,19 +524,19 @@ def test_an_own_base_scan_edits_as_the_same_pixels_at_nikons_exposures(tmp_path)
 
     # The stored scan stays as the scanner took it
     assert np.array_equal(tifffile.imread(own_capture.path("scan.tiff")), at_own_base)
-    own = NikonEditSession(own_capture.root, editor_size=32, display_size=24, draft_size=16)
+    own = NikonEditSession(own_capture.root, editor_size=32, thumbnail_size=24)
     reference = NikonEditSession(
-        nikon_capture.root, editor_size=32, display_size=24, draft_size=16
+        nikon_capture.root, editor_size=32, thumbnail_size=24
     )
     assert np.array_equal(own.full_source, at_nikon)
     assert np.array_equal(own.captured_exposures, reference.captured_exposures)
-    for quality in ("draft", "display", "editor"):
+    for quality in ("thumbnail", "editor"):
         assert np.array_equal(own.sources[quality], reference.sources[quality])
     settings = EditSettings.from_mapping({"cms": False})
-    own_image, _ = own.render(settings, quality="display")
-    reference_image, _ = reference.render(settings, quality="display")
+    own_image, _ = own.render(settings, quality="thumbnail")
+    reference_image, _ = reference.render(settings, quality="thumbnail")
     assert np.array_equal(own_image, reference_image)
 
     # A capture without the record line reads its scan file as stored
-    plain = NikonEditSession(nikon_capture.root, editor_size=32, display_size=24, draft_size=16)
+    plain = NikonEditSession(nikon_capture.root, editor_size=32, thumbnail_size=24)
     assert np.array_equal(plain.full_source, at_nikon)

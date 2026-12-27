@@ -323,7 +323,7 @@ def session(request):
 def test_real_frames_at_every_preview_size(native, session):
     from nkcolor.image import rgb16_to_rgb8
 
-    for quality in ("draft", "display", "editor"):
+    for quality in ("thumbnail", "editor"):
         source = np.asarray(session.sources[quality])[..., :3]
         longest = max(source.shape[:2])
         shown = rgb16_to_rgb8(source)
@@ -358,7 +358,7 @@ def test_real_frames_full_size_reductions(native, session):
 def test_real_frame_export_formats(native, session, tmp_path):
     from nkcolor.image import rgb16_to_rgb8
 
-    source = np.ascontiguousarray(np.asarray(session.sources["display"])[..., :3])
+    source = np.ascontiguousarray(np.asarray(session.sources["thumbnail"])[..., :3])
     shown = rgb16_to_rgb8(source)
     for level in (0, 3, 9):
         assert native_codecs.encode_png(source, level) == reference.encode_png(source, level)
@@ -382,7 +382,7 @@ def test_infrared_preview_sizes_match_the_numpy_reference(native):
     from nkcolor.nikon.edit import _infrared_pyramid
 
     plane = np.random.default_rng(9).integers(0, 65536, (1013, 1517), dtype=np.uint16)
-    targets = {"draft": 280, "display": 1000, "editor": 1800}
+    targets = {"thumbnail": 480, "editor": 2400}
     native_result = _infrared_pyramid(plane, targets)
     with native_core.python_reference_for_tests():
         reference_result = _infrared_pyramid(plane, targets)

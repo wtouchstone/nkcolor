@@ -17,7 +17,7 @@ CAPTURE = Path(__file__).resolve().parents[2] / "images/verification/ls50/comple
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
 def test_a_full_read_with_a_raw_transform_keeps_the_stored_scan_at_the_editor_size():
     probe = NikonEditSession(CAPTURE)
-    sources = {name: probe.sources[name] for name in ("draft", "display", "editor")}
+    sources = {name: probe.sources[name] for name in ("thumbnail", "editor")}
     calls = []
 
     def transform(rgb):
@@ -40,7 +40,7 @@ def test_a_full_read_with_a_raw_transform_keeps_the_stored_scan_at_the_editor_si
 @pytest.mark.skipif(not CAPTURE.exists(), reason="the complete capture is not present")
 def test_no_raw_transform_keeps_nothing():
     probe = NikonEditSession(CAPTURE)
-    sources = {name: probe.sources[name] for name in ("draft", "display", "editor")}
+    sources = {name: probe.sources[name] for name in ("thumbnail", "editor")}
     session = NikonEditSession(CAPTURE, preview_sources=sources)
     session.full_source
     assert session.raw_preview() is None

@@ -285,8 +285,7 @@ def test_nikon_editor_reads_a_packed_tiff_directly(tmp_path):
 
     editor = NikonEditSession(
         packed_path,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
     )
 
@@ -318,7 +317,7 @@ def test_reduced_packed_tiff_averages_pixels_and_keeps_nikon_evidence(tmp_path):
         "source_scan_sha256": source.capture_manifest["sha256"][scan_file],
         "pixel_sha256": source.descriptor["pixel_sha256"],
     }
-    editor = NikonEditSession(reduced.path, draft_size=4, display_size=4, editor_size=4)
+    editor = NikonEditSession(reduced.path, thumbnail_size=4, editor_size=4)
     assert editor.full_source_shape == (4, 5, 3)
 
 

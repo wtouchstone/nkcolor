@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from nkcolor.image.pyramid import block_average, block_average_python, build_pyramid
+from nkcolor.nikon.edit import cap_long_edge
 
 
 @pytest.mark.parametrize(
@@ -86,10 +87,28 @@ def test_named_pyramid_matches_three_independent_existing_reductions():
     image = np.random.default_rng(20260915).integers(
         0, 65_536, size=(73, 101, 3), dtype=np.uint16
     )
-    targets = {"draft": 17, "display": 31, "editor": 59}
+    targets = {"thumbnail": 31, "editor": 59}
 
     pyramid = build_pyramid(image, targets)
 
     assert tuple(pyramid) == tuple(targets)
     for name, target in targets.items():
         assert np.array_equal(pyramid[name], block_average(image, target))
+
+
+def test_cap_long_edge_reduces_only_when_larger_than_target():
+    rgb = np.arange(60 * 100 * 3, dtype=np.uint16).reshape(60, 100, 3)
+    assert cap_long_edge(rgb, None) is rgb
+    assert cap_long_edge(rgb, 0) is rgb
+    assert cap_long_edge(rgb, 100) is rgb
+    assert cap_long_edge(rgb, 200) is rgb
+
+    small_rgb = cap_long_edge(rgb, 50)
+    assert max(small_rgb.shape[:2]) == 50
+    assert small_rgb.shape == (30, 50, 3)
+    assert small_rgb.dtype == np.uint16
+
+    ir = np.arange(60 * 100, dtype=np.uint16).reshape(60, 100)
+    small_ir = cap_long_edge(ir, 50)
+    assert small_ir.shape == (30, 50)
+    assert small_ir.dtype == np.uint16

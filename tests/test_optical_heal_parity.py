@@ -168,7 +168,7 @@ def test_nikon_session_full_optical_masks_after_release_with_skewed_exposures(tm
     raw[60:66, 180:186, :] = 63_000
     packed = _write_nikon_packed_scan(tmp_path, raw)
 
-    session = NikonEditSession(packed, draft_size=64, display_size=96, editor_size=130)
+    session = NikonEditSession(packed, thumbnail_size=96, editor_size=130)
     settings_auto = EditSettings.from_mapping(
         {
             "infrared_dust": "off",
@@ -249,7 +249,7 @@ def test_editor_preview_heal_uses_full_res_skirt_not_overdilated_preview_mask(tm
 
     # 5x downsampled editor preview (100x100): old 2-preview-px dilation reached +10 full-res px
     # right across the y=250 sky edge.
-    session = NikonEditSession(packed, draft_size=50, display_size=80, editor_size=100)
+    session = NikonEditSession(packed, thumbnail_size=80, editor_size=100)
     session.release_full_source()
 
     settings = EditSettings.from_mapping(
@@ -438,7 +438,7 @@ def test_optical_source_cache_invalidates_when_roll_dmax_changes(tmp_path):
     raw = np.repeat(tex[..., None], 3, axis=2)
     raw[108:112, 108:112, :] = 600
     packed = _write_nikon_packed_scan(tmp_path, raw)
-    session = NikonEditSession(packed, draft_size=60, display_size=90, editor_size=120)
+    session = NikonEditSession(packed, thumbnail_size=90, editor_size=120)
     settings = EditSettings.from_mapping(
         {"optical_dust_detect": True, "optical_dust_model": "heuristic", "cms": False}
     )

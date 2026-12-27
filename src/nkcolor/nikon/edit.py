@@ -122,6 +122,38 @@ def _infrared_pyramid(
     return dict(zip(names, levels))
 
 
+def cap_long_edge(image: np.ndarray, max_pixels: Optional[int]) -> np.ndarray:
+    """Area-reduce a raw image so its longest side is at most ``max_pixels``."""
+    if max_pixels is None or max_pixels <= 0:
+        return image
+    longest = max(image.shape[:2])
+    if longest <= max_pixels:
+        return image
+    scale = float(max_pixels) / float(longest)
+    return native_codecs.resize_area(image, fx=scale, fy=scale)
+
+
+def _cap_pyramid(
+    levels: Mapping[str, np.ndarray], targets: Mapping[str, int]
+) -> Dict[str, np.ndarray]:
+    """Ensure each named pyramid level does not exceed its target long edge."""
+    return {name: cap_long_edge(value, targets[name]) for name, value in levels.items()}
+
+
+def _match_infrared_to_rgb(
+    ir_levels: Mapping[str, np.ndarray], rgb_levels: Mapping[str, np.ndarray]
+) -> Dict[str, np.ndarray]:
+    """Match each infrared level's shape to the corresponding RGB level."""
+    matched: Dict[str, np.ndarray] = {}
+    for name, plane in ir_levels.items():
+        rgb = rgb_levels.get(name)
+        if rgb is not None and plane.shape[:2] != rgb.shape[:2]:
+            matched[name] = native_codecs.resize_area(plane, (rgb.shape[1], rgb.shape[0]))
+        else:
+            matched[name] = plane
+    return matched
+
+
 def _clean_rgb_ir(
     rgb: np.ndarray,
     infrared: np.ndarray,
@@ -426,9 +458,8 @@ class NikonEditSession:
     def __init__(
         self,
         capture: Path,
-        draft_size: int = 280,
-        display_size: int = 1000,
-        editor_size: int = 1800,
+        thumbnail_size: int = 480,
+        editor_size: int = 2400,
         source: Optional[np.ndarray] = None,
         preview_sources: Optional[Mapping[str, np.ndarray]] = None,
         density_bounds: Optional[np.ndarray] = None,
@@ -520,20 +551,19 @@ class NikonEditSession:
             else:
                 self.sources = {
                     quality: checked_rgb(quality, preview_sources[quality])
-                    for quality in ("draft", "display", "editor")
+                    for quality in ("thumbnail", "editor")
                 }
             if isinstance(preview_infrared_sources, LazySources):
                 self.infrared_sources = preview_infrared_sources.with_check(checked_infrared)
             elif preview_infrared_sources:
-                for quality in ("draft", "display", "editor"):
+                for quality in ("thumbnail", "editor"):
                     self.infrared_sources[quality] = checked_infrared(
                         quality, preview_infrared_sources[quality]
                     )
             self.full_source_shape = raw_shape or tuple(self.sources["editor"].shape)
         else:
             targets = {
-                "draft": draft_size,
-                "display": display_size,
+                "thumbnail": thumbnail_size,
                 "editor": editor_size,
             }
             eager = targets if preview_qualities is None else {
@@ -558,12 +588,17 @@ class NikonEditSession:
                 self._full_source = self._prepared_rgb(source[..., :3])
                 self.full_source_shape = tuple(self._full_source.shape)
             self.sources = _PreviewSources(
-                build_pyramid(self._full_source, eager) if eager else {},
+                _cap_pyramid(build_pyramid(self._full_source, eager), eager) if eager else {},
                 {name: target for name, target in targets.items() if name not in eager},
-                lambda target: build_pyramid(self.full_source, {"level": target})["level"],
+                lambda target: cap_long_edge(
+                    build_pyramid(self.full_source, {"level": target})["level"], target
+                ),
             )
             if preview_qualities is None and self._full_infrared is not None:
-                self.infrared_sources = _infrared_pyramid(self._full_infrared, targets)
+                self.infrared_sources = _match_infrared_to_rgb(
+                    _infrared_pyramid(self._full_infrared, targets),
+                    {name: self.sources[name] for name in targets},
+                )
         self.frame_context = frame_context or NikonFrameContext.from_capture(self.bundle)
         self.precalibration_builder = PrecalibrationBuilder(self.frame_context)
         self.nikon_renderer = NikonRenderer(self.frame_context)
@@ -729,18 +764,28 @@ class NikonEditSession:
             raise ValueError("this packed TIFF has no infrared channel")
         targets = {
             name: max(self.sources[name].shape[:2])
-            for name in ("draft", "display", "editor")
+            for name in ("thumbnail", "editor")
         }
-        self.infrared_sources = _infrared_pyramid(full, targets)
+        self.infrared_sources = _match_infrared_to_rgb(
+            _infrared_pyramid(full, targets),
+            {name: self.sources[name] for name in ("thumbnail", "editor")},
+        )
         return self.infrared_sources[quality]
 
-    def source_for(self, settings: EditSettings, quality: str) -> np.ndarray:
+    def source_for(
+        self,
+        settings: EditSettings,
+        quality: str,
+        max_pixels: Optional[int] = None,
+    ) -> np.ndarray:
         """Return raw RGB or a dust-cleaned source for one render size."""
         source = self.full_source if quality == "full" else self.sources[quality]
+        if quality != "full" and max_pixels is not None:
+            source = cap_long_edge(source, max_pixels)
         if settings.infrared_dust != "off":
             if not self.infrared_available:
                 raise ValueError("this packed TIFF has no infrared channel")
-            key = (quality, settings.infrared_dust)
+            key = (quality, source.shape[:2], settings.infrared_dust)
             cleaned = None
             if quality != "full":
                 with self._lock():
@@ -749,6 +794,10 @@ class NikonEditSession:
                     cleaned = cached[0]
             if cleaned is None:
                 infrared = self.full_infrared if quality == "full" else self._preview_infrared(quality)
+                if infrared.shape[:2] != source.shape[:2]:
+                    infrared = native_codecs.resize_area(
+                        infrared, (source.shape[1], source.shape[0])
+                    )
                 scale = max(source.shape[:2]) / max(1, max(self.full_source_shape[:2]))
                 dpi = max(1, int(round(self.scan_dpi * scale)))
                 result = self._dust_cleaner(
@@ -1852,6 +1901,7 @@ class NikonEditSession:
         self,
         settings: EditSettings,
         quality: str = "editor",
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
         """Render through inversion and stop before enhancement, keeping
         unclipped display-space highlight scale (`float32` or None) so the
@@ -1860,7 +1910,7 @@ class NikonEditSession:
             raise ValueError("unknown preview quality")
         started = perf_counter()
         output, scale, parameters, _preoutput, _tables = self._render_inversion_unclipped(
-            self.source_for(settings, quality), settings
+            self.source_for(settings, quality, max_pixels=max_pixels), settings
         )
         return output, scale, {
             "quality": quality,
@@ -1875,7 +1925,8 @@ class NikonEditSession:
     def render_post_cms_with_scale(
         self,
         settings: EditSettings,
-        quality: str = "draft",
+        quality: str = "thumbnail",
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, object]]:
         """Render one preview through Nikon CMS, keeping unclipped display-space
         highlight scale (`float32` or None) for single post-output recovery."""
@@ -1883,7 +1934,7 @@ class NikonEditSession:
             raise ValueError("unknown preview quality")
         started = perf_counter()
         output, scale, parameters, _preoutput, tables = self._render_inversion_unclipped(
-            self.source_for(settings, quality), settings
+            self.source_for(settings, quality, max_pixels=max_pixels), settings
         )
         enhancement_started = perf_counter()
         output = self.apply_drag_stage(output, settings)
@@ -1907,13 +1958,16 @@ class NikonEditSession:
         settings: EditSettings,
         quality: str = "editor",
         recovery_bounds=None,
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Dict[str, object]]:
         """Render through inversion and stop before digital enhancement."""
         if quality not in self.sources:
             raise ValueError("unknown preview quality")
         started = perf_counter()
         output, parameters, _preoutput, _tables = self._render_inversion(
-            self.source_for(settings, quality), settings, recovery_bounds=recovery_bounds
+            self.source_for(settings, quality, max_pixels=max_pixels),
+            settings,
+            recovery_bounds=recovery_bounds,
         )
         return output, {
             "quality": quality,
@@ -1930,12 +1984,13 @@ class NikonEditSession:
         settings: EditSettings,
         quality: str = "editor",
         recovery_bounds=None,
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Dict[str, object]]:
         if quality not in self.sources:
             raise ValueError("unknown preview quality")
         started = perf_counter()
         output, parameters, _preoutput, _tables, enhancement_ms = self._render_source(
-            self.source_for(settings, quality),
+            self.source_for(settings, quality, max_pixels=max_pixels),
             settings,
             recovery_bounds=recovery_bounds,
         )
@@ -1952,8 +2007,9 @@ class NikonEditSession:
     def render_post_cms(
         self,
         settings: EditSettings,
-        quality: str = "draft",
+        quality: str = "thumbnail",
         recovery_bounds=None,
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Dict[str, object]]:
         """Render one preview through Nikon CMS at 16-bit precision.
 
@@ -1964,7 +2020,9 @@ class NikonEditSession:
             raise ValueError("unknown preview quality")
         started = perf_counter()
         output, parameters, _preoutput, tables, enhancement_ms = self._render_source(
-            self.source_for(settings, quality), settings, recovery_bounds=recovery_bounds
+            self.source_for(settings, quality, max_pixels=max_pixels),
+            settings,
+            recovery_bounds=recovery_bounds,
         )
         elapsed = (perf_counter() - started) * 1000.0
         return output, {
@@ -2004,12 +2062,13 @@ class NikonEditSession:
     def render(
         self,
         settings: EditSettings,
-        quality: str = "draft",
+        quality: str = "thumbnail",
         recovery_bounds=None,
+        max_pixels: Optional[int] = None,
     ) -> Tuple[np.ndarray, Dict[str, object]]:
         """Render one 8-bit preview of the post-CMS image."""
         output, metadata = self.render_post_cms(
-            settings, quality=quality, recovery_bounds=recovery_bounds
+            settings, quality=quality, recovery_bounds=recovery_bounds, max_pixels=max_pixels
         )
         return rgb16_to_rgb8(output), metadata
 
@@ -2344,7 +2403,7 @@ class NikonEditSession:
             return cached.copy()
         tables, reference = self.density_view()
         bounds, _reference = shared_relative_density_bounds(
-            self._density_source(self.sources["display"], tables),
+            self._density_source(self.sources["thumbnail"], tables),
             source_max=FS16,
             reference=reference,
         )
@@ -2354,7 +2413,7 @@ class NikonEditSession:
     def density_bounds_for_crop(self, crop_bounds) -> np.ndarray:
         tables, reference = self.density_view()
         bounds, _reference = shared_relative_density_bounds(
-            self._density_source(crop_normalized(self.sources["display"], crop_bounds), tables),
+            self._density_source(crop_normalized(self.sources["thumbnail"], crop_bounds), tables),
             source_max=FS16,
             reference=reference,
         )
@@ -2365,7 +2424,7 @@ class NikonEditSession:
     ) -> Dict[str, object]:
         bounds = self.absolute_density_bounds() if density_bounds is None else np.asarray(density_bounds, dtype=np.float32).reshape(3, 2)
         tables, reference = self.density_view()
-        source = self.sources["display"]
+        source = self.sources["thumbnail"]
         if crop_bounds is not None:
             source = crop_normalized(source, crop_bounds)
         source = self._density_source(source, tables)

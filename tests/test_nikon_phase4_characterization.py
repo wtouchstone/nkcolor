@@ -50,8 +50,7 @@ def generic_session() -> NikonEditSession:
     return NikonEditSession(
         CAPTURE,
         source=SOURCE,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
         verify=False,
     )
@@ -188,8 +187,7 @@ def test_captured_builder_path_rebuilds_the_saved_model(tmp_path):
     session = NikonEditSession(
         bundle.root,
         source=SOURCE,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
     )
     parameters, preoutput, tables = session._build(
@@ -208,7 +206,7 @@ def test_captured_builder_path_rebuilds_the_saved_model(tmp_path):
         EditSettings.from_mapping({"cms": False}), tile_rows=1
     )
     preview, _metadata = session.render(
-        EditSettings.from_mapping({"cms": False}), "draft"
+        EditSettings.from_mapping({"cms": False}), "thumbnail"
     )
     assert _digest(full) == (
         "01d30c285b35bd554ba1d97eaa52731d7bf5d98365487f674a5c8dd25c81b517"
@@ -240,7 +238,7 @@ def test_generic_meter_render_has_saved_16_and_8_bit_pixels(
     settings = EditSettings.from_mapping(mapping)
 
     full, _metadata = generic_session.render_full_base(settings, tile_rows=2)
-    preview, _metadata = generic_session.render(settings, "draft")
+    preview, _metadata = generic_session.render(settings, "thumbnail")
 
     assert _digest(full) == expected_16
     assert _digest(preview) == expected_8
@@ -291,8 +289,7 @@ def test_parallel_requests_share_one_exact_model_build(monkeypatch):
     session = NikonEditSession(
         CAPTURE,
         source=SOURCE,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
         verify=False,
     )
@@ -427,8 +424,7 @@ def test_public_model_and_renderer_match_the_captured_builder_path(tmp_path):
     legacy = NikonEditSession(
         bundle.root,
         source=SOURCE,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
     )
     context = NikonFrameContext.from_capture(bundle)
@@ -463,8 +459,7 @@ def test_compatibility_session_reuses_a_prebuilt_frame_context(monkeypatch):
     session = NikonEditSession(
         CAPTURE,
         source=SOURCE,
-        draft_size=8,
-        display_size=8,
+        thumbnail_size=8,
         editor_size=8,
         verify=False,
         bundle=bundle,

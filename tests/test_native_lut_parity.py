@@ -301,7 +301,7 @@ def test_real_capture_light_conversion_matches_python(capture_sessions):
     # The meter conversion runs inside light_variant
     assert native_variant.context.reference.tobytes() == reference_variant.context.reference.tobytes()
     assert native_variant.context.span.tobytes() == reference_variant.context.span.tobytes()
-    for quality in ("draft", "display", "editor"):
+    for quality in ("thumbnail", "editor"):
         source = native_session.sources[quality]
         found = native_session.light_source(source, settings)
         with native_core.python_reference_for_tests():
@@ -333,9 +333,9 @@ def test_real_capture_preview_render_matches_python(capture_sessions):
 
     native_session, reference_session = capture_sessions
     settings = EditSettings.from_mapping({"cms": False})
-    found, _ = native_session.render_preview_inversion(settings, quality="display")
+    found, _ = native_session.render_preview_inversion(settings, quality="thumbnail")
     with native_core.python_reference_for_tests():
-        expected, _ = reference_session.render_preview_inversion(settings, quality="display")
+        expected, _ = reference_session.render_preview_inversion(settings, quality="thumbnail")
     assert found.tobytes() == expected.tobytes()
     eight = rgb16_to_rgb8(found)
     assert eight.tobytes() == _numpy_8bit(expected).tobytes()

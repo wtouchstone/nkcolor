@@ -35,20 +35,20 @@ def test_each_array_loads_once_on_first_access():
 
 
 def test_check_runs_on_load_and_with_check_adds_one():
-    arrays = {"display": np.zeros((2, 3, 4), np.uint16)}
+    arrays = {"thumbnail": np.zeros((2, 3, 4), np.uint16)}
     calls, loaders = _counting(arrays)
     sources = LazySources(loaders, lambda _name, value: value[..., :3])
     checked = sources.with_check(lambda _name, value: value + 1)
 
-    assert checked["display"].shape == (2, 3, 3)
-    assert int(checked["display"].max()) == 1
-    assert calls == ["display"]
+    assert checked["thumbnail"].shape == (2, 3, 3)
+    assert int(checked["thumbnail"].max()) == 1
+    assert calls == ["thumbnail"]
 
     def refuse(name, _value):
         raise ValueError(f"bad {name}")
 
-    with pytest.raises(ValueError, match="bad display"):
-        LazySources(loaders, refuse)["display"]
+    with pytest.raises(ValueError, match="bad thumbnail"):
+        LazySources(loaders, refuse)["thumbnail"]
 
 
 def test_set_and_delete_replace_the_loader():

@@ -112,8 +112,8 @@ def test_session_with_roll_base_is_byte_identical():
         CAPTURE, roll_conversion=rn.RollConversion(base=np.array([5.3, 5.7, 5.6]))
     )
     settings = EditSettings.from_mapping({"cms": False})
-    first, _ = plain_session.render(settings, "display")
-    second, _ = roll_session.render(settings, "display")
+    first, _ = plain_session.render(settings, "thumbnail")
+    second, _ = roll_session.render(settings, "thumbnail")
     assert hashlib.sha256(first.tobytes()).digest() == hashlib.sha256(second.tobytes()).digest()
     assert np.array_equal(
         plain_session.precalibration_model(settings).tables,

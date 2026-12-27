@@ -246,7 +246,7 @@ def test_density_bounds_for_crop_exclude_scan_border():
     source[-10:] = 1
     source[:, :10] = 1
     source[:, -10:] = 1
-    session.sources = {"display": source}
+    session.sources = {"thumbnail": source}
     session.captured_exposures = np.ones(3, dtype=np.float32)
     session.meter_exposures = np.ones(3, dtype=np.float32)
     session.reference = np.zeros(3, dtype=np.float32)
@@ -262,7 +262,7 @@ def test_density_bounds_for_crop_recalculate_after_each_crop_change():
     source = np.empty((80, 100, 3), dtype=np.uint16)
     source[:, :50] = 8000
     source[:, 50:] = 40000
-    session.sources = {"display": source}
+    session.sources = {"thumbnail": source}
     session.captured_exposures = np.ones(3, dtype=np.float32)
     session.meter_exposures = np.ones(3, dtype=np.float32)
     session.reference = np.zeros(3, dtype=np.float32)
@@ -361,7 +361,7 @@ def test_optimized_builder_keeps_rendered_pixels_exact():
         "matrix": [[1, .03, 0], [-.02, 1, .01], [0, .02, 1]],
         "cms": False,
     })
-    image, metadata = session.render(settings, "display")
+    image, metadata = session.render(settings, "thumbnail")
     assert metadata["final_exposures"] == [101059, 193708, 248000]
     assert hashlib.sha256(image.tobytes()).hexdigest() == (
         BASELINE_OUTPUTS["pixels"]["ls50_cms_off_display_u8"]
@@ -391,11 +391,11 @@ def test_custom_analysis_rectangle_rebuilds_the_nikon_analyzer(monkeypatch):
 def test_reduced_source_keeps_the_same_pixels_for_thumbnail_work():
     capture = Path(__file__).resolve().parents[2] / "images/verification/ls50/complete-20260902"
     full = NikonEditSession(capture)
-    reduced = NikonEditSession(capture, source=full.sources["display"])
+    reduced = NikonEditSession(capture, source=full.sources["thumbnail"])
     settings = EditSettings.from_mapping({"cms": False})
 
-    expected, _metadata = full.render(settings, "display")
-    actual, _metadata = reduced.render(settings, "display")
+    expected, _metadata = full.render(settings, "thumbnail")
+    actual, _metadata = reduced.render(settings, "thumbnail")
 
     assert np.array_equal(actual, expected)
 
@@ -409,8 +409,8 @@ def test_straight_precalibration_point_does_not_change_rendered_pixels():
         "curves": {"red": [[0, 0], [0.5, 0.5], [1, 1]]},
     })
 
-    expected, _metadata = session.render(unchanged, "display")
-    actual, _metadata = session.render(with_point, "display")
+    expected, _metadata = session.render(unchanged, "thumbnail")
+    actual, _metadata = session.render(with_point, "thumbnail")
 
     assert np.array_equal(actual, expected)
 
@@ -446,12 +446,12 @@ def test_highlight_recovery_is_optional_and_maps_the_extended_range_to_white():
     crop = (0.024386, 0.025848, 0.996541, 0.975418)
     exact, _ = session.render(
         EditSettings.from_mapping({"cms": False}),
-        "display",
+        "thumbnail",
         recovery_bounds=crop,
     )
     recovered, _ = session.render(
         EditSettings.from_mapping({"cms": False, "highlight_recovery": True}),
-        "display",
+        "thumbnail",
         recovery_bounds=crop,
     )
 
@@ -460,7 +460,7 @@ def test_highlight_recovery_is_optional_and_maps_the_extended_range_to_white():
 
     explicit_off, _ = session.render(
         EditSettings.from_mapping({"cms": False, "highlight_recovery": False}),
-        "display",
+        "thumbnail",
     )
     assert np.array_equal(explicit_off, exact)
 
@@ -521,11 +521,11 @@ def test_highlight_recovery_changes_the_cms_preview_inside_the_real_crop():
     crop = (0.024386, 0.025848, 0.996541, 0.975418)
 
     exact, _ = session.render(
-        EditSettings.from_mapping({"cms": True}), "display", recovery_bounds=crop
+        EditSettings.from_mapping({"cms": True}), "thumbnail", recovery_bounds=crop
     )
     recovered, _ = session.render(
         EditSettings.from_mapping({"cms": True, "highlight_recovery": True}),
-        "display",
+        "thumbnail",
         recovery_bounds=crop,
     )
 
@@ -557,15 +557,15 @@ def test_preview_sizes_not_asked_for_are_built_when_first_read():
     eager = NikonEditSession(capture)
     lazy = NikonEditSession(capture, preview_qualities=())
     assert lazy._full_source is None and dict.__len__(lazy.sources) == 0
-    assert all(quality in lazy.sources for quality in ("draft", "display", "editor"))
+    assert all(quality in lazy.sources for quality in ("thumbnail", "editor"))
     assert "full" not in lazy.sources
     assert lazy.full_source_shape == eager.full_source_shape
-    for quality in ("display", "draft", "editor"):
+    for quality in ("thumbnail", "editor"):
         assert np.array_equal(lazy.sources[quality], eager.sources[quality])
     settings = EditSettings.from_mapping({"cms": False})
-    assert np.array_equal(lazy.render(settings, "display")[0], eager.render(settings, "display")[0])
-    partial = NikonEditSession(capture, preview_qualities=("display",))
-    assert dict.__contains__(partial.sources, "display") and not dict.__contains__(partial.sources, "editor")
+    assert np.array_equal(lazy.render(settings, "thumbnail")[0], eager.render(settings, "thumbnail")[0])
+    partial = NikonEditSession(capture, preview_qualities=("thumbnail",))
+    assert dict.__contains__(partial.sources, "thumbnail") and not dict.__contains__(partial.sources, "editor")
 
 
 def test_highlight_headroom_reads_only_its_samples_and_matches_the_full_scan():
@@ -584,13 +584,13 @@ def test_highlight_headroom_reads_only_its_samples_and_matches_the_full_scan():
     for capture in captures:
         probe = NikonEditSession(capture, verify=False)
         # The server opens a frame with its prepared previews from disk
-        previews = {name: probe.sources[name] for name in ("draft", "display", "editor")}
+        previews = {name: probe.sources[name] for name in ("thumbnail", "editor")}
         sampled = NikonEditSession(capture, verify=False, preview_sources=previews)
-        sampled.render(settings, "display", recovery_bounds=crop)
+        sampled.render(settings, "thumbnail", recovery_bounds=crop)
         assert sampled._full_source is None
         full = NikonEditSession(capture, verify=False)
         full.full_source
-        full.render(settings, "display", recovery_bounds=crop)
+        full.render(settings, "thumbnail", recovery_bounds=crop)
         assert list(sampled.highlight_recovery_cache.values.values()) == list(
             full.highlight_recovery_cache.values.values()
         )
@@ -600,14 +600,14 @@ def test_highlight_headroom_reads_only_its_samples_and_matches_the_full_scan():
         assert grid is sampled.headroom_grid()
         saved = NikonEditSession(capture, verify=False, preview_sources=previews, headroom_source=grid)
         saved._read_full_pixels = lambda: (_ for _ in ()).throw(AssertionError("read the scan"))
-        saved.render(settings, "display", recovery_bounds=crop)
+        saved.render(settings, "thumbnail", recovery_bounds=crop)
         assert list(saved.highlight_recovery_cache.values.values()) == list(
             full.highlight_recovery_cache.values.values()
         )
         # Another crop takes its part of the same grid
         other = (0.2, 0.1, 0.7, 0.9)
-        sampled.render(settings, "display", recovery_bounds=other)
-        full.render(settings, "display", recovery_bounds=other)
+        sampled.render(settings, "thumbnail", recovery_bounds=other)
+        full.render(settings, "thumbnail", recovery_bounds=other)
         assert sorted(sampled.highlight_recovery_cache.values.values()) == sorted(
             full.highlight_recovery_cache.values.values()
         )

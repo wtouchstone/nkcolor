@@ -73,7 +73,7 @@ def _ls8000_session():
     if not LS8000_CAPTURE.is_file():
         pytest.skip("the LS-8000 verification capture is not in this checkout")
     if "ls8000" not in _SESSIONS:
-        _SESSIONS["ls8000"] = NikonEditSession(LS8000_CAPTURE, preview_qualities=("draft",))
+        _SESSIONS["ls8000"] = NikonEditSession(LS8000_CAPTURE, preview_qualities=("thumbnail",))
     return _SESSIONS["ls8000"]
 
 
@@ -101,8 +101,8 @@ def test_off_is_nikon_exactly_on_the_ls8000():
     ))
     # Same builder, same cached model: the capture check of Nikon's tables ran
     assert off is nikon
-    expected, _ = session.render(EditSettings.from_mapping({"cms": False}), "draft")
-    actual, _ = session.render(EditSettings.from_mapping({"cms": False, "ls5000_black": None}), "draft")
+    expected, _ = session.render(EditSettings.from_mapping({"cms": False}), "thumbnail")
+    actual, _ = session.render(EditSettings.from_mapping({"cms": False, "ls5000_black": None}), "thumbnail")
     assert np.array_equal(actual, expected)
 
 
@@ -122,8 +122,8 @@ def test_clip_replaces_only_the_fixed_output_table():
     # every channel's floor well under it.
     assert int(nikon.rendered_tables.min()) / 257 >= 30
     assert np.all(clip.rendered_tables.min(axis=1) / 257 < 20)
-    image, _ = session.render(EditSettings.from_mapping({"cms": False, "ls5000_black": {"clip": True}}), "draft")
-    assert image.shape == session.sources["draft"].shape
+    image, _ = session.render(EditSettings.from_mapping({"cms": False, "ls5000_black": {"clip": True}}), "thumbnail")
+    assert image.shape == session.sources["thumbnail"].shape
 
 
 def test_clip_and_mix_runs_the_ls5000_channel_mix_rule():
@@ -153,7 +153,7 @@ def test_clip_and_mix_runs_the_ls5000_channel_mix_rule():
 
 
 def test_the_setting_has_no_effect_on_another_scanner():
-    session = NikonEditSession(LS50_CAPTURE, preview_qualities=("draft",))
+    session = NikonEditSession(LS50_CAPTURE, preview_qualities=("thumbnail",))
     assert not session.ls5000_black_applies
     nikon = session.precalibration_model(EditSettings.from_mapping({"cms": False}))
     on = session.precalibration_model(EditSettings.from_mapping(

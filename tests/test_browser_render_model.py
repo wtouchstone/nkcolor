@@ -65,7 +65,7 @@ def _browser_render(session, source, browser):
 def test_the_browser_steps_give_the_session_render(edit):
     session = _session()
     settings = EditSettings.from_mapping(edit)
-    source = session.sources["draft"]
+    source = session.sources["thumbnail"]
     browser = session.browser_render_model(settings, recovery_bounds=BOUNDS)
     expected, *_ = session._render_inversion(source, settings, recovery_bounds=BOUNDS)
     assert browser.source_tables is not None
