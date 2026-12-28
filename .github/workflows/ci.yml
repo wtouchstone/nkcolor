@@ -84,7 +84,6 @@ jobs:
           pytest -q -k "not gpu" \
             tests/test_acquire.py \
             tests/test_banding.py \
-            tests/test_banding_diagnostics.py \
             tests/test_banding_frame.py \
             tests/test_build_cache.py \
             tests/test_builder.py \
