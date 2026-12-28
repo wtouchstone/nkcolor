@@ -169,6 +169,34 @@ jobs:
     needs: [version, wheels, sdist]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Extract release notes from tag annotation
+        id: notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          if [ "$(git cat-file -t "refs/tags/${RELEASE_TAG}")" = "tag" ]; then
+            git tag -l --format='%(contents)' "${RELEASE_TAG}" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > release-notes.md
+          fi
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "body_path=release-notes.md" >> "$GITHUB_OUTPUT"
+            echo "Using annotated tag message for ${RELEASE_TAG}:"
+            cat release-notes.md
+          else
+            rm -f release-notes.md
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            echo "No annotated tag message for ${RELEASE_TAG}; falling back to generated notes."
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -184,5 +212,6 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: release-assets/*
