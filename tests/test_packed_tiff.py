@@ -88,7 +88,7 @@ def test_packed_tiff_has_one_interleaved_rgbi_image_and_verified_sidecar(tmp_pat
     source_pixels = tifffile.imread(bundle.path(bundle.manifest["scan"]["file"]))
     app_metadata = bundle.root.parent / "nkcolor"
     app_metadata.mkdir()
-    (app_metadata / "edits.json").write_text('{"edit":true}\n')
+    (app_metadata / "edits.json").write_text('{"edit":true}\n', newline="\n")
     packed_path = tmp_path / "packed.tiff"
 
     packed = pack_capture_tiff(bundle.root, packed_path)

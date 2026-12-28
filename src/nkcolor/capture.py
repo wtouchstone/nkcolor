@@ -457,13 +457,13 @@ def package_nkscan_frame(
         meter_destination = meter_dir / f"pass-{number:02d}.tiff"
         shutil.copy2(meter_source, meter_destination)
         copied.append(meter_destination)
-        packaged_pass = {**pass_record, "file": str(meter_destination.relative_to(destination))}
+        packaged_pass = {**pass_record, "file": meter_destination.relative_to(destination).as_posix()}
         meter_ir_source = source / f"{stem}_meter_{number}_IR.tiff"
         if meter_ir_source.is_file():
             meter_ir_destination = meter_dir / f"pass-{number:02d}-infrared.tiff"
             shutil.copy2(meter_ir_source, meter_ir_destination)
             copied.append(meter_ir_destination)
-            packaged_pass["infrared_file"] = str(meter_ir_destination.relative_to(destination))
+            packaged_pass["infrared_file"] = meter_ir_destination.relative_to(destination).as_posix()
         meter_passes.append(packaged_pass)
 
     for evidence in sorted(source.glob(f"{stem}_*.bin")):
@@ -499,7 +499,7 @@ def package_nkscan_frame(
             target = evidence_dir / artifact.name
             shutil.copy2(artifact, target)
             copied.append(target)
-            dust[key] = str(target.relative_to(destination))
+            dust[key] = target.relative_to(destination).as_posix()
         target = evidence_dir / "dust.json"
         target.write_text(json.dumps(dust, indent=2) + "\n")
         copied.append(target)
@@ -578,7 +578,7 @@ def package_nkscan_frame(
             "orientation": "nkscan-sensor-rows",
             "nikon_analyzer_rect": analyzer_rect,
         },
-        "evidence": [str(path.relative_to(destination)) for path in copied],
+        "evidence": [path.relative_to(destination).as_posix() for path in copied],
     }
     command_source = source / "command.json"
     if command_source.is_file():
@@ -604,16 +604,16 @@ def package_nkscan_frame(
         manifest["banding"] = {
             key: banding[key] for key in ("format", "scanner_model", "dpi") if key in banding
         }
-        manifest["banding"]["record"] = str(
-            (evidence_dir / "banding.json").relative_to(destination)
-        )
+        manifest["banding"]["record"] = (
+            evidence_dir / "banding.json"
+        ).relative_to(destination).as_posix()
     scan_digest = _sha256(full_source)
     ir_digest = _sha256(full_ir_source) if (has_ir and not copy_scan) else None
     manifest["sha256"] = {stored_scan_name: scan_digest}
     if ir_digest is not None:
         manifest["sha256"]["infrared.tiff"] = ir_digest
     manifest["sha256"].update({
-        str(path.relative_to(destination)): _sha256(path) for path in copied
+        path.relative_to(destination).as_posix(): _sha256(path) for path in copied
     })
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if not copy_scan:

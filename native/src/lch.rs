@@ -61,7 +61,7 @@ pub(crate) fn numpy_sincos_f32(x: f32, cosine: bool) -> f32 {
         // NumPy calls the C library for large values.
         return if cosine { x.cos() } else { x.sin() };
     }
-    let quadrant = (x * TWO_OVER_PI + RINT_MAGIC) - RINT_MAGIC;
+    let quadrant = x.mul_add(TWO_OVER_PI, RINT_MAGIC) - RINT_MAGIC;
     let mut reduced = quadrant.mul_add(PIO2_HIGH, x);
     reduced = quadrant.mul_add(PIO2_MEDIUM, reduced);
     reduced = quadrant.mul_add(PIO2_LOW, reduced);

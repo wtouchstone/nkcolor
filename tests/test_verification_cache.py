@@ -177,12 +177,20 @@ def test_native_failed_write_keeps_the_prior_receipt_and_leaves_no_temporary_fil
     first = store.verify(source, "content-a", lambda: {"version": 1})
     receipt_path = store.receipt_path(source, "content-a")
     original = receipt_path.read_bytes()
-    receipt_path.parent.chmod(0o500)
+    if os.name == "nt":
+        # Windows ignores POSIX directory execute/write bits; a read-only
+        # receipt makes the atomic replace fail with PermissionDenied.
+        receipt_path.chmod(0o400)
+    else:
+        receipt_path.parent.chmod(0o500)
     try:
         with pytest.raises(OSError):
             store.verify(source, "content-a", lambda: {"version": 2}, force=True)
     finally:
-        receipt_path.parent.chmod(0o700)
+        if os.name == "nt":
+            receipt_path.chmod(0o600)
+        else:
+            receipt_path.parent.chmod(0o700)
 
     assert receipt_path.read_bytes() == original
     assert store.lookup(source, "content-a") == first
